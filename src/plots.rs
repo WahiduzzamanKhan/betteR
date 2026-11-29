@@ -104,6 +104,17 @@ impl PlotRelay {
         *self.variables_comm.lock().unwrap() = Some(comm_id.to_string());
     }
 
+    /// The comms still open at exit: the help and variables comms the console
+    /// opened, and the plot and data explorer comms it relays.
+    pub fn console_comms(&self) -> Vec<String> {
+        let help = self.help_comm.lock().unwrap().clone();
+        let variables = self.variables_comm.lock().unwrap().clone();
+        let mut ids: Vec<String> = help.into_iter().chain(variables).collect();
+        ids.extend(self.comms.lock().unwrap().iter().cloned());
+        ids.extend(self.data_comms.lock().unwrap().iter().cloned());
+        ids
+    }
+
     pub fn handle(&self, msg: &Message) -> PlotEvent {
         let c = &msg.content;
         let comm_id = c["comm_id"].as_str().unwrap_or_default();
@@ -520,6 +531,18 @@ mod tests {
         assert_eq!(pad_base64("QUJDRA"), "QUJDRA==");
         assert_eq!(pad_base64("QUJD\nRA=="), "QUJDRA==");
         assert_eq!(normalized(&json!({ "data": "QQ", "mime_type": "image/png" }))["data"], "QQ==");
+    }
+
+    #[test]
+    fn console_comms_lists_everything_to_close() {
+        let relay = PlotRelay::new(None);
+        relay.set_help_comm("h");
+        relay.set_variables_comm("v");
+        relay.comms.lock().unwrap().insert("p".into());
+        relay.data_comms.lock().unwrap().insert("d".into());
+        let mut ids = relay.console_comms();
+        ids.sort();
+        assert_eq!(ids, ["d", "h", "p", "v"]);
     }
 
     fn detect(vars: &[(&str, &str)]) -> Option<ImageProtocol> {

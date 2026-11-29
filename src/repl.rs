@@ -142,6 +142,8 @@ pub struct Repl {
     width: u16,
     ide: Option<Arc<Ide>>,
     dap_comm: Option<String>,
+    /// The `lsp` server comm, held for the console's own completion.
+    lsp_comm: Option<String>,
     /// Raised to make `read_line` yield to the main loop (IDE request,
     /// debugger command, or output from another client).
     wake: Arc<AtomicBool>,
@@ -333,6 +335,7 @@ impl Repl {
             width: terminal_width(),
             ide: None,
             dap_comm: None,
+            lsp_comm: None,
             wake: Arc::new(AtomicBool::new(false)),
             idle_inbox: Arc::new(Mutex::new(VecDeque::new())),
             queue: VecDeque::new(),
@@ -766,10 +769,11 @@ impl Repl {
 
     fn open_lsp(&mut self) -> Result<LspClient> {
         let client = self.client.clone();
-        let (_, port) = client
+        let (comm_id, port) = client
             .lock()
             .unwrap()
             .start_server_comm("lsp", Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
+        self.lsp_comm = Some(comm_id);
         LspClient::connect(port, &std::env::current_dir()?)
     }
 
@@ -1352,6 +1356,19 @@ impl Repl {
     fn shutdown(&mut self) -> i32 {
         let client = self.client.clone();
         let client = client.lock().unwrap();
+        // Close the comms this console opened. An attached kernel outlives us,
+        // and would otherwise keep their threads and state (and the help and
+        // variables comms' watchers) for a client that is gone.
+        let alive = match &mut self.origin {
+            Origin::Spawned(kernel) => !kernel.has_exited(),
+            Origin::Attached(_) => client.is_alive(),
+        };
+        if alive {
+            let own = self.ui_comm.iter().chain(&self.dap_comm).chain(&self.lsp_comm).cloned();
+            for comm_id in own.chain(self.plots.console_comms()) {
+                let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
+            }
+        }
         match &mut self.origin {
             Origin::Spawned(kernel) => {
                 let killed = !kernel.has_exited() && {
