@@ -945,10 +945,25 @@ impl Repl {
         }
     }
 
-    /// Erases the prompt line left on screen after yielding mid-edit.
+    /// Erases the prompt left on screen after yielding mid-edit: every row of
+    /// the buffer, and the menu and signature line below it. reedline leaves
+    /// the cursor on the row of the insertion point, so go up to the first row
+    /// of the prompt, then clear to the end of the screen.
     fn clear_prompt(&mut self) {
         if std::mem::take(&mut self.prompt_on_screen) {
-            print!("\r\x1b[2K");
+            let up = self.editor.as_ref().map_or(0, |editor| {
+                rows_above_cursor(
+                    &self.prompt.input,
+                    &self.prompt.continuation,
+                    editor.current_buffer_contents(),
+                    editor.current_insertion_point(),
+                    terminal_width(),
+                )
+            });
+            if up > 0 {
+                print!("\x1b[{up}A");
+            }
+            print!("\r\x1b[J");
             self.prompt_overwritten = true;
         }
     }
@@ -1455,6 +1470,28 @@ fn newline_key(setting: Newline, kitty: bool, hosted: bool) -> (NewlineKey, &'st
     }
 }
 
+/// How many screen rows the cursor is below the first row of the prompt, for
+/// a buffer drawn after `prompt` (and `continuation` on later lines) in a
+/// terminal `width` columns wide, with the cursor at byte offset `cursor`.
+fn rows_above_cursor(prompt: &str, continuation: &str, buffer: &str, cursor: usize, width: u16) -> usize {
+    use unicode_width::UnicodeWidthStr;
+    let width = usize::from(width).max(1);
+    let cursor = cursor.min(buffer.len());
+    let before = buffer.get(..cursor).unwrap_or(buffer);
+    let lines: Vec<&str> = before.split('\n').collect();
+    let mut rows = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let lead = if i == 0 { prompt } else { continuation };
+        let cols = lead.width() + line.width();
+        if i + 1 < lines.len() {
+            rows += cols.saturating_sub(1) / width + 1;
+        } else {
+            rows += cols / width;
+        }
+    }
+    rows
+}
+
 fn terminal_width() -> u16 {
     crossterm::terminal::size().map(|(w, _)| w).unwrap_or(80)
 }
@@ -1589,6 +1626,19 @@ fn percent_decode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::rows_above_cursor;
+
+    #[test]
+    fn rows_above_cursor_counts_lines_and_wraps() {
+        assert_eq!(rows_above_cursor("> ", "+ ", "", 0, 80), 0);
+        assert_eq!(rows_above_cursor("> ", "+ ", "abc", 3, 80), 0);
+        assert_eq!(rows_above_cursor("> ", "+ ", "a\nb\nc", 5, 80), 2);
+        assert_eq!(rows_above_cursor("> ", "+ ", "a\nb\nc", 1, 80), 0);
+        // 10 columns: "> " plus 18 characters wraps onto the third row.
+        assert_eq!(rows_above_cursor("> ", "+ ", &"x".repeat(18), 18, 10), 2);
+        assert_eq!(rows_above_cursor("> ", "+ ", &format!("{}\nb", "x".repeat(18)), 19, 10), 2);
+    }
+
     use serde_json::{json, Value};
 
     use super::{
