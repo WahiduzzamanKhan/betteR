@@ -22,7 +22,7 @@ use crate::config::{Accept, Config, Newline, Popup};
 use crate::highlight::RHighlighter;
 use crate::ide::Ide;
 use crate::jupyter::{Channel, KernelClient, Message};
-use crate::kernel::SpawnedKernel;
+use crate::kernel::{SessionEnd, SpawnedKernel, QUIT_GRACE};
 use crate::lsp::{CompletionBackend, LspClient, LspCompleter, Trigger};
 use crate::plots::{
     detect_image_protocol, inline_image, ImageProtocol, PlotEvent, PlotRelay, HELP_COMM_TARGET, VARIABLES_COMM_TARGET,
@@ -175,6 +175,11 @@ pub struct Repl {
 /// How R introduces the lines it prints when the browser stops (`debugging
 /// in:` comes first when a function flagged with `debug()` is called).
 const DEBUG_PREFIXES: [&str; 4] = ["Called from: ", "debugging in: ", "debug at ", "debug: "];
+
+/// A script's exit code after Ctrl-C interrupted it: 128 + `SIGINT` on Unix, as
+/// a shell reports a command that Ctrl-C ended; `STATUS_CONTROL_C_EXIT`
+/// (`0xC000013A`) on Windows, as `cmd` and PowerShell report one.
+const INTERRUPTED_EXIT_CODE: i32 = if cfg!(windows) { 0xC000_013A_u32 as i32 } else { 130 };
 
 /// Held output that no browser prompt claimed within this time is the user's own.
 const DEBUG_HOLD: Duration = Duration::from_secs(1);
@@ -643,7 +648,19 @@ impl Repl {
         LspClient::connect(port, &std::env::current_dir()?)
     }
 
-    pub fn run(&mut self) -> Result<()> {
+    /// The interactive session. Returns the console's exit code: R's own exit
+    /// status, or 1 if it crashed or had to be stopped. An attached console
+    /// can't see its kernel's status, so it exits 0.
+    pub fn run(&mut self) -> Result<i32> {
+        // Shut down even after an error, so R runs `.Last` and a crash's kept
+        // log is mentioned.
+        let result = self.run_loop();
+        self.finish_line();
+        let code = self.shutdown();
+        result.map(|()| if matches!(self.origin, Origin::Attached(_)) { 0 } else { code })
+    }
+
+    fn run_loop(&mut self) -> Result<()> {
         loop {
             self.pump()?;
             if let Some(job) = self.queue.pop_front() {
@@ -683,8 +700,6 @@ impl Repl {
                 _ => continue,
             }
         }
-        self.finish_line();
-        self.shutdown();
         Ok(())
     }
 
@@ -820,15 +835,20 @@ impl Repl {
     }
 
     /// Non-interactive mode: run piped input, stopping at the first error.
-    /// Returns false on an R error or if the R session died.
-    pub fn run_script(&mut self, code: &str) -> Result<bool> {
-        let ok = match self.execute_all(code, None, false)? {
-            Outcome::Done { error, .. } => !error,
-            Outcome::KernelGone => true,
-        };
+    /// Returns the console's exit code: the session's own when it isn't 0
+    /// (`q(status = N)`, or 1 for a crash or a stopped R), else 130 if Ctrl-C
+    /// interrupted the script (`STATUS_CONTROL_C_EXIT` on Windows), 1 on an R
+    /// error, or 0.
+    pub fn run_script(&mut self, code: &str) -> Result<i32> {
+        let result = self.execute_all(code, None, false);
         self.finish_line();
-        let clean = self.shutdown();
-        Ok(ok && clean)
+        let session = self.shutdown();
+        let script = match result? {
+            Outcome::Done { interrupted: true, .. } => INTERRUPTED_EXIT_CODE,
+            Outcome::Done { error, .. } => i32::from(error),
+            Outcome::KernelGone => 0,
+        };
+        Ok(if session != 0 { session } else { script })
     }
 
     /// Runs each top-level expression in turn. `echo` shows each one after the
@@ -1169,32 +1189,43 @@ impl Repl {
     }
 
     /// A kernel we spawned is shut down; an attached kernel is left running.
-    /// Returns false (and says so) if the R session died rather than exiting.
-    fn shutdown(&mut self) -> bool {
+    /// Returns the exit code for how the session ended: R's status if it quit
+    /// (`q(status = N)` included, silently), else 1, saying so: R crashed, R
+    /// didn't quit in time and was stopped, or the attached kernel went away.
+    fn shutdown(&mut self) -> i32 {
         let client = self.client.clone();
         let client = client.lock().unwrap();
         match &mut self.origin {
             Origin::Spawned(kernel) => {
-                if !kernel.has_exited() {
+                let killed = !kernel.has_exited() && {
                     let _ = client.send(Channel::Control, "shutdown_request", json!({ "restart": false }));
-                    kernel.stop(Duration::from_secs(3));
+                    kernel.stop(QUIT_GRACE)
+                };
+                let end = kernel.session_end(killed);
+                kernel.clean_exit = end != SessionEnd::Crashed;
+                match end {
+                    SessionEnd::Quit(_) => {},
+                    SessionEnd::Stopped => {
+                        let msg = format!("R didn't quit within {} s; stopped it", QUIT_GRACE.as_secs());
+                        eprintln!("{}", Color::Yellow.paint(msg));
+                    },
+                    SessionEnd::Crashed => {
+                        let reason = crate::arklog::failure_reason_in(&kernel.log_file)
+                            .map(|r| format!(": {r}"))
+                            .unwrap_or_default();
+                        let msg =
+                            format!("R session ended abnormally{reason}; ark log kept at {}", kernel.log_file.display());
+                        eprintln!("{}", Color::LightRed.paint(msg));
+                    },
                 }
-                kernel.clean_exit = kernel.exited_successfully();
-                if !kernel.clean_exit {
-                    let reason = crate::arklog::failure_reason_in(&kernel.log_file)
-                        .map(|r| format!(": {r}"))
-                        .unwrap_or_default();
-                    let msg = format!("R session ended abnormally{reason}; ark log kept at {}", kernel.log_file.display());
-                    eprintln!("{}", Color::LightRed.paint(msg));
-                }
-                kernel.clean_exit
+                end.exit_code()
             },
             Origin::Attached(_) => {
-                let alive = client.is_alive();
-                if !alive {
-                    eprintln!("{}", Color::LightRed.paint("The attached kernel stopped responding."));
+                if client.is_alive() {
+                    return 0;
                 }
-                alive
+                eprintln!("{}", Color::LightRed.paint("The attached kernel stopped responding."));
+                1
             },
         }
     }

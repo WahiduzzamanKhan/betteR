@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -724,6 +725,54 @@ check("--reset-config --yes writes the template and keeps a .bak",
 # startup.r_home reaches the kernel the console starts (it can't start R there).
 r = piped("1 + 1", ["--set", "startup.r_home=/nonexistent/R"])
 check("startup.r_home is used for the kernel", r.returncode == 1 and "/nonexistent/R" in r.stderr, r.stderr[-400:])
+
+# Exit status (#13): the console exits with the session's status.
+r = piped('cat("before\\n"); q(status = 3); cat("after\\n")')
+check("piped q(status = 3) exits 3, without a crash message",
+      r.returncode == 3 and "before" in r.stdout and "after" not in r.stdout and "abnormally" not in r.stderr,
+      (r.returncode, r.stdout[-300:], r.stderr[-300:]))
+r = piped(".Last <- function() Sys.sleep(4)\n1 + 1")
+check("a .Last that takes 4 s finishes, exit 0", r.returncode == 0 and r.stderr.strip() == "",
+      (r.returncode, r.stderr[-300:]))
+start = time.time()
+r = piped(".Last <- function() Sys.sleep(60)\n1 + 1")
+check("a .Last that doesn't end is stopped after 5 s, with its own message, exit 1",
+      r.returncode == 1 and "R didn't quit within 5 s; stopped it" in r.stderr and "abnormally" not in r.stderr
+      and time.time() - start < 40, (r.returncode, r.stderr[-300:]))
+if not WINDOWS:
+    # Ctrl-C reaches the console alone here; it interrupts R, as in a terminal.
+    p = subprocess.Popen([BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         env=isolated_env())
+    p.stdin.write('cat("started\\n"); Sys.sleep(30); cat("not interrupted\\n")\n')
+    p.stdin.close()
+    started = p.stdout.readline()
+    time.sleep(0.5)
+    p.send_signal(signal.SIGINT)
+    try:
+        out, err = p.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+    check("a piped script interrupted with Ctrl-C exits 130",
+          "started" in started and p.returncode == 130 and "not interrupted" not in out, (p.returncode, out, err))
+
+# Interactive: q(status = N), and a crash (R's process killed).
+t = Term()
+t.expect(READY, TOP, timeout=60)
+t.send("q(status = 4)\r")
+status = t.p.wait()
+check("interactive q(status = 4) exits 4, without a crash message",
+      status == 4 and "abnormally" not in ANSI.sub("", t.raw + t.buf), (status, ANSI.sub("", t.raw + t.buf)))
+t = Term()
+t.expect(READY, TOP, timeout=60)
+t.raw = ""
+# Windows defines only SIGINT and SIGTERM: `tools::SIGKILL` is NA there, and
+# pskill silently ignores it. Any defined signal is TerminateProcess(pid, 1).
+t.send(f"tools::pskill(Sys.getpid(), tools::{'SIGTERM' if WINDOWS else 'SIGKILL'})\r")
+# On Windows, a killed process exits 1 like `q(status = 1)`, so only the status tells.
+crashed = t.expect("R session ended abnormally", timeout=30) if not WINDOWS else True
+status = t.p.wait()
+check("the console exits 1 when R crashes", crashed and status == 1, (status, ANSI.sub("", t.raw + t.buf)))
 
 r = subprocess.run([BIN, "--print-config", "--set", "completion.popup=tab"], capture_output=True, text=True,
                    env=isolated_env({"BETTER_SHIFT_ENTER": "1"}), timeout=30)
