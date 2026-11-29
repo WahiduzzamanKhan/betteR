@@ -237,6 +237,16 @@ impl KernelProgram {
     }
 }
 
+/// Where the kernel's stderr goes: the end of its log, so what it prints before
+/// ark's logger starts (a loader error for R's libraries, a startup panic, an
+/// unknown argument) is kept next to the rest and shows up wherever the log
+/// is pointed to. ark appends to the log too, so the two don't overwrite each
+/// other. Discarded if the log can't be opened; the kernel's own logging then
+/// fails as well.
+fn stderr_to_log(log: &Path) -> Stdio {
+    std::fs::OpenOptions::new().create(true).append(true).open(log).map_or_else(|_| Stdio::null(), Stdio::from)
+}
+
 fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
@@ -257,7 +267,12 @@ fn spawn_in(
     log_file: Option<PathBuf>,
     settings: &Config,
 ) -> Result<(SpawnedKernel, ConnectionInfo)> {
+    let auto_log = log_file.is_none();
     start(dir.clone(), program, log_file, settings).inspect_err(|_| {
+        // The log is created for the kernel's stderr before it's launched.
+        if auto_log {
+            let _ = std::fs::remove_file(dir.join("ark.log"));
+        }
         // No `SpawnedKernel` exists to clean up: don't leave the key behind.
         remove_session_files(&dir.join("kernel.json"), &dir);
     })
@@ -297,7 +312,7 @@ fn start(
         .arg(&*log_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_to_log(&log_file));
     // The R this console resolved (`--set startup.r_home` included), as the
     // variable both kernels read; and its config file, for the built-in one.
     // An empty setting means "unset", so an inherited empty `R_HOME` must not
@@ -411,6 +426,30 @@ mod tests {
         let config = Config::load(None, &[]);
         assert!(spawn_in(dir.clone(), &program, None, &config).is_err());
         assert!(!dir.exists(), "left behind: {:?}", std::fs::read_dir(&dir).map(|d| d.count()));
+    }
+
+    #[test]
+    fn kernel_stderr_lands_in_the_log() {
+        let dir = private_dir().unwrap();
+        let log = dir.join("ark.log");
+        std::fs::write(&log, "earlier\n").unwrap();
+        #[cfg(unix)]
+        let mut command = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo boom >&2"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo boom 1>&2"]);
+            c
+        };
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr_to_log(&log));
+        assert!(command.status().unwrap().success());
+        let text = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(text.starts_with("earlier\n") && text.contains("boom"), "{text:?}");
     }
 
     #[test]
