@@ -39,6 +39,8 @@ base64 = "0.23"
 [target.'cfg(unix)'.dependencies]
 # termios, to keep keys typed ahead intact (src/typeahead.rs).
 libc = "0.2.191"
+# SIGTERM and SIGHUP end the console cleanly (src/kernel.rs).
+signal-hook = "0.3.18"
 
 [target.'cfg(windows)'.dependencies]
 # For `--standard-dll-search-order` (conda R); same pinned commit as ark.

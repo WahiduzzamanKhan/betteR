@@ -218,6 +218,8 @@ fn run() -> Result<i32> {
         None => {
             let program = kernel::KernelProgram::from_flag(settings.ark())?;
             let (kernel, info) = kernel::spawn(&program, args.log.clone(), &settings)?;
+            #[cfg(unix)]
+            kernel.exit_on_termination()?;
             (info, Origin::Spawned(kernel))
         },
     };
