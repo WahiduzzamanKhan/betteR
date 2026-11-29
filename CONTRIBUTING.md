@@ -46,7 +46,7 @@ gitGraph
 
 ## Releasing
 
-The console ([betteR](https://github.com/WahiduzzamanKhan/betteR)) and the VS Code extension ([vs_code_betteR](https://github.com/WahiduzzamanKhan/vs_code_betteR)) are released together, with the same version number. Do each step in both repos, console first.
+The console ([betteR](https://github.com/WahiduzzamanKhan/betteR)) and the VS Code extension ([vs_code_betteR](https://github.com/WahiduzzamanKhan/vs_code_betteR)) are released together: `major.minor` is the same in both, and patch versions may differ (a hotfix bumps the patch version in one repo only). The extension installs the newest console of its own minor line. Do each step in both repos, console first.
 
 1. Cut `release/x.y.z` from `develop`.
 2. Set the version to `x.y.z-rc.1` (`Cargo.toml` here, `package.json` in the extension), commit and push the tag `vx.y.z-rc.1`. Tags with `-rc` are published as GitHub pre-releases, so `releases/latest` and the install scripts don't pick them up.

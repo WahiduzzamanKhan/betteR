@@ -98,7 +98,7 @@ Each release lists the SHA-256 checksum of every archive (`sha256.sum`) if you w
 
 To update, run the install command again.
 
-If you use [betteR for VS Code](https://github.com/WahiduzzamanKhan/vs_code_betteR), keep the extension and `better` on the same minor version: extension 0.2.x works with console 0.2.x. While betteR is at 0.x, a new minor version (0.2 → 0.3) can change how the two talk to each other, and patch versions (0.2.0 → 0.2.1) don't. If they don't fit, the extension says which one to update.
+If you use [betteR for VS Code](https://github.com/WahiduzzamanKhan/vs_code_betteR), keep the extension and `better` on the same minor version: extension 0.2.x works with console 0.2.x. While betteR is at 0.x, a new minor version (0.2 → 0.3) can change how the two talk to each other, and patch versions (0.2.0 → 0.2.1) don't. The extension refuses a console older than it supports or one that speaks another protocol version, and says which one to update. It can't tell a console of a newer minor version that changed something else, so keep the two on the same minor version.
 
 To uninstall, delete `better` from `~/.cargo/bin` (`better.exe` from `%USERPROFILE%\.cargo\bin` on Windows), or run `cargo uninstall better` if you built it with `cargo install`.
 
