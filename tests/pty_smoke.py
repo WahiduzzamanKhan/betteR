@@ -766,7 +766,9 @@ check("interactive q(status = 4) exits 4, without a crash message",
 t = Term()
 t.expect(READY, TOP, timeout=60)
 t.raw = ""
-t.send("tools::pskill(Sys.getpid(), tools::SIGKILL)\r")
+# Windows defines only SIGINT and SIGTERM: `tools::SIGKILL` is NA there, and
+# pskill silently ignores it. Any defined signal is TerminateProcess(pid, 1).
+t.send(f"tools::pskill(Sys.getpid(), tools::{'SIGTERM' if WINDOWS else 'SIGKILL'})\r")
 # On Windows, a killed process exits 1 like `q(status = 1)`, so only the status tells.
 crashed = t.expect("R session ended abnormally", timeout=30) if not WINDOWS else True
 status = t.p.wait()
