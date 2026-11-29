@@ -285,6 +285,19 @@ if not WINDOWS:
     ok, out = t.run("22 + 1")
     check("Alt-Enter inserts a newline", not ran_early and ok and "[1] 12" in out and "[1] 23" in out, out)
 
+    # Typed ahead while R is busy: the keys wait, unechoed and untranslated,
+    # for the next prompt. In the terminal's cooked mode, ESC CR would echo as
+    # `^[` and arrive as ESC LF, which reedline reads as Ctrl-Alt-J (a `j`).
+    t.raw = ""
+    t.send("Sys.sleep(2)\r")
+    t.expect(r"\x1b\[\?2004l", timeout=10)
+    t.idle(0.5)
+    t.send("33 + 1\x1b\r44 + 1\r")
+    ok = t.expect(READY, TOP, READY, TOP, timeout=20)
+    out = ANSI.sub("", t.raw + t.buf)
+    check("keys typed while R is busy keep Alt-Enter's newline",
+          ok and "^[" not in out and "[1] 34" in out and "[1] 45" in out and "not found" not in out, out)
+
 t.run("y <- mtcars")
 t.raw = ""
 t.send("y$cy\t")
