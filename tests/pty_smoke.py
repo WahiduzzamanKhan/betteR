@@ -774,6 +774,22 @@ crashed = t.expect("R session ended abnormally", timeout=30) if not WINDOWS else
 status = t.p.wait()
 check("the console exits 1 when R crashes", crashed and status == 1, (status, ANSI.sub("", t.raw + t.buf)))
 
+# A log that an earlier session wrote to (`--log` reused) doesn't tell how this one ended.
+OLD_LOG = ("  2026-11-20T08:00:00.000001Z ERROR  Panic! In file '/x/start.rs' at line 55: Unsupported R version 4.1.2\n"
+           "Backtrace:\n\n  2026-11-20T08:00:00.000002Z ERROR  Can't connect\n")
+with tempfile.TemporaryDirectory() as d:
+    reused = os.path.join(d, "ark.log")
+    with open(reused, "w") as f:
+        f.write(OLD_LOG)
+    r = piped("q(status = 3)", ["--log", reused])
+    check("q(status = 3) with a reused --log that holds an old panic exits 3, without a crash message",
+          r.returncode == 3 and "abnormally" not in r.stderr, (r.returncode, r.stderr[-300:]))
+    if not WINDOWS:
+        r = piped("tools::pskill(Sys.getpid(), tools::SIGKILL)", ["--log", reused])
+        check("a crash with a reused --log doesn't report the old panic",
+              r.returncode == 1 and "R session ended abnormally" in r.stderr and "Unsupported R version" not in r.stderr,
+              (r.returncode, r.stderr[-300:]))
+
 r = subprocess.run([BIN, "--print-config", "--set", "completion.popup=tab"], capture_output=True, text=True,
                    env=isolated_env({"BETTER_SHIFT_ENTER": "1"}), timeout=30)
 check("deprecated BETTER_SHIFT_ENTER still works, with a warning",
