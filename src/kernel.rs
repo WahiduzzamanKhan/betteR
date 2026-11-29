@@ -300,8 +300,16 @@ fn start(
         .stderr(Stdio::null());
     // The R this console resolved (`--set startup.r_home` included), as the
     // variable both kernels read; and its config file, for the built-in one.
-    if let Some(home) = settings.r_home() {
-        command.env("R_HOME", home);
+    // An empty setting means "unset", so an inherited empty `R_HOME` must not
+    // reach ark, which would take it as a path that doesn't exist.
+    match settings.r_home() {
+        Some(home) => command.env("R_HOME", home),
+        None => command.env_remove("R_HOME"),
+    };
+    // The built-in kernel reloads the config file, so pass the resolved value
+    // (empty included) rather than let the file's `r_home` win over a flag.
+    if matches!(program, KernelProgram::BuiltIn) {
+        command.arg("--set").arg(format!("startup.r_home={}", settings.r_home().unwrap_or("")));
     }
     if let Some(path) = &settings.path {
         command.env("BETTER_CONFIG", path);

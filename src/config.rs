@@ -8,6 +8,7 @@
 //! Read once at startup; the console only writes the file to create the
 //! template or reset it.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -220,7 +221,7 @@ impl Flag {
     /// `--set key=value`.
     pub fn set(arg: &str) -> Self {
         match arg.split_once('=') {
-            Some((key, value)) => Flag { flag: "--set", key: key.trim().to_string(), value: value.to_string() },
+            Some((key, value)) => Flag { flag: "--set", key: key.trim().to_string(), value: value.trim().to_string() },
             // Reported, with what was given, when the settings are applied.
             None => Flag { flag: "--set", key: String::new(), value: arg.to_string() },
         }
@@ -237,12 +238,13 @@ pub struct Args {
 
 impl Args {
     /// Takes `--config <path>` or `--set <key=value>`; false for any other argument.
-    pub fn take(&mut self, arg: &str, value: &mut dyn FnMut() -> Result<String>) -> Result<bool> {
+    pub fn take(&mut self, arg: &str, value: &mut dyn FnMut() -> Result<OsString>) -> Result<bool> {
         match arg {
             "--config" => self.config = Some(value()?.into()),
             "--set" => {
                 let v = value()?;
-                self.flags.push(Flag::set(&v));
+                let v = v.to_str().with_context(|| format!("--set needs text, not {v:?}"))?;
+                self.flags.push(Flag::set(v));
             },
             _ => return Ok(false),
         }
@@ -553,6 +555,12 @@ impl Config {
 /// (also on macOS, where `dirs::config_dir()` is `~/Library/Application
 /// Support`; the installer's receipt is in `~/.config/better` already), and
 /// `%APPDATA%\better\config.toml` on Windows.
+/// True if the config file was named (`--config` or `$BETTER_CONFIG`) rather
+/// than being the default location.
+pub fn is_explicit_path(flag: &Option<PathBuf>) -> bool {
+    flag.is_some() || std::env::var_os("BETTER_CONFIG").is_some_and(|p| !p.is_empty())
+}
+
 pub fn path(flag: Option<PathBuf>) -> Option<PathBuf> {
     flag.or_else(|| std::env::var_os("BETTER_CONFIG").filter(|p| !p.is_empty()).map(PathBuf::from))
         .or_else(default_path)
@@ -764,6 +772,20 @@ mod tests {
         let c = Config::load(Some(std::env::temp_dir().join("better-no-such-dir/config.toml")), &[]);
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
         assert_eq!(c.min_chars(), 3);
+    }
+
+    #[test]
+    fn set_trims_the_value() {
+        assert_eq!(set("completion.popup = tab ").value, "tab");
+        let c = load(None, &[], &[set("completion.popup = tab ")]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn an_empty_flag_overrides_the_file_and_env() {
+        let file = "[startup]\nr_home = \"/file\"\n";
+        let c = load(Some(file), &[("R_HOME", "/env")], &[set("startup.r_home=")]);
+        assert_eq!(c.r_home(), None);
     }
 
     #[test]

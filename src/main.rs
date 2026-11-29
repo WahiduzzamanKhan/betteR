@@ -39,7 +39,7 @@ USAGE:
 OPTIONS:
     -f, --connection-file <PATH>  Attach to a running kernel instead of starting one
         --ark <PATH>              Use a separate ark binary instead of the built-in kernel
-        --log <PATH>              Write the launched kernel's log here
+        --log <PATH>              Write the launched kernel's log here (ignored with -f)
         --no-lsp                  Disable LSP-backed completion
         --set <KEY=VALUE>         Override a setting, e.g. --set completion.accept=enter (repeatable)
         --config <PATH>           Read settings from this file (default: ~/.config/better/config.toml,
@@ -81,20 +81,25 @@ fn parse_args() -> Result<Option<Args>> {
         reset_config: false,
         yes: false,
     };
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
-        let mut value = |name: &str| it.next().with_context(|| format!("{name} needs a value"));
-        if args.settings.take(&arg, &mut || value(&arg))? {
+    let mut it = std::env::args_os().skip(1);
+    while let Some(os_arg) = it.next() {
+        let arg = os_arg.to_string_lossy().into_owned();
+        let mut os_value = || it.next().with_context(|| format!("{arg} needs a value"));
+        if args.settings.take(os_arg.to_str().unwrap_or_default(), &mut os_value)? {
             continue;
         }
-        match arg.as_str() {
-            "-f" | "--connection-file" => args.connection_file = Some(value(&arg)?.into()),
+        let mut value = || -> Result<String> {
+            let v = os_value()?;
+            v.into_string().map_err(|v| anyhow::anyhow!("{arg} needs text, not {v:?}"))
+        };
+        match os_arg.to_str().unwrap_or_default() {
+            "-f" | "--connection-file" => args.connection_file = Some(os_value()?.into()),
             "--ark" => args.settings.flags.push(config::Flag {
                 flag: "--ark",
                 key: "startup.ark".into(),
-                value: value(&arg)?,
+                value: os_value()?.into_string().map_err(|v| anyhow::anyhow!("--ark needs text, not {v:?}"))?,
             }),
-            "--log" => args.log = Some(value(&arg)?.into()),
+            "--log" => args.log = Some(os_value()?.into()),
             "--no-lsp" => args.settings.flags.push(config::Flag {
                 flag: "--no-lsp",
                 key: "completion.lsp".into(),
@@ -106,7 +111,7 @@ fn parse_args() -> Result<Option<Args>> {
             "--lsp-stdio" => args.lsp_stdio = true,
             "--shutdown" => args.shutdown = true,
             "--ide" => {
-                let port = value(&arg)?;
+                let port = value()?;
                 args.ide_port = Some(port.parse().with_context(|| format!("--ide needs a port number, not `{port}`"))?);
             },
             "-h" | "--help" => {
@@ -117,7 +122,7 @@ fn parse_args() -> Result<Option<Args>> {
                 println!("better {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             },
-            other => bail!("unknown argument `{other}`\n\n{USAGE}"),
+            _ => bail!("unknown argument `{arg}`\n\n{USAGE}"),
         }
     }
     Ok(Some(args))
@@ -189,6 +194,13 @@ fn run() -> Result<i32> {
         let path = config_path.context("can't tell where the config file goes: no home directory")?;
         return Ok(if config::reset(&path, args.yes)? { 0 } else { 1 });
     }
+    let explicit_config = config::is_explicit_path(&args.settings.config);
+    if explicit_config && let Some(path) = config_path.as_ref().filter(|p| !p.exists()) {
+        eprintln!("better: the config file {} doesn't exist; using the defaults (it isn't created)", path.display());
+    }
+    if args.log.is_some() && args.connection_file.is_some() {
+        eprintln!("better: --log is ignored with -f: the session was started elsewhere, so its log is wherever that was told to put it");
+    }
     let mut settings = config::Config::load(config_path.clone(), &args.settings.flags);
     if args.ide_port.is_some() {
         settings.hosted();
@@ -199,7 +211,8 @@ fn run() -> Result<i32> {
         return Ok(0);
     }
     // First start: create the template, which covers every way of installing.
-    if let Some(path) = &config_path {
+    // Not for a file that was named: a mistyped path shouldn't leave directories.
+    if let Some(path) = config_path.as_ref().filter(|_| !explicit_config) {
         config::write_template_if_missing(path);
     }
     settings.print_warnings();
