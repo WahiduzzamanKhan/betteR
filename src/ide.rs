@@ -156,19 +156,25 @@ impl Ide {
 
     /// Sends `message` with a fresh `id` and waits for the IDE's reply to it.
     pub fn request_value(&self, mut message: Value, timeout: Duration) -> Result<Value> {
-        if self.is_closed() {
-            bail!("the IDE closed the connection");
-        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
+        // Registered before `closed` is checked: the reader thread sets
+        // `closed` before it drops the pending senders, so either this sees
+        // it, or the sender is dropped and the wait below ends at once.
         self.pending.lock().unwrap().insert(id, tx);
+        if self.is_closed() {
+            self.pending.lock().unwrap().remove(&id);
+            bail!("the IDE closed the connection");
+        }
         message["id"] = json!(id);
         self.send(message);
         let reply = rx.recv_timeout(timeout);
         self.pending.lock().unwrap().remove(&id);
-        match reply? {
-            Ok(value) => Ok(value),
-            Err(error) => bail!("the IDE could not answer: {error}"),
+        match reply {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => bail!("the IDE could not answer: {error}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => bail!("the IDE didn't answer within {timeout:?}"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the IDE closed the connection"),
         }
     }
 }
@@ -208,6 +214,31 @@ mod tests {
         assert!(ide.request_value(json!({ "type": "resolve", "item": {} }), t).is_err());
         // A genuine "nothing here" is still an answer.
         assert_eq!(ide.request("signature", "x", 1, t).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn request_errors_say_what_happened() {
+        // An IDE that reads the request and hangs up without answering.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            let _hello = lines.next();
+            let _request = lines.next();
+        });
+        let ide = Ide::connect(port, "token", Arc::new(AtomicBool::new(false))).unwrap();
+        let start = std::time::Instant::now();
+        let err = ide.request("complete", "x", 1, Duration::from_secs(30)).unwrap_err();
+        assert_eq!(err.to_string(), "the IDE closed the connection");
+        assert!(start.elapsed() < Duration::from_secs(10), "waited {:?}", start.elapsed());
+        // Once closed, at once.
+        assert_eq!(ide.request("complete", "x", 1, Duration::from_secs(30)).unwrap_err().to_string(), "the IDE closed the connection");
+
+        // An IDE that never answers.
+        let ide = fake_ide(|_| json!({ "type": "ignored" }));
+        let err = ide.request("complete", "x", 1, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.to_string(), "the IDE didn't answer within 100ms");
     }
 
     #[test]

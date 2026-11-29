@@ -140,6 +140,29 @@ impl PlotRelay {
         ids
     }
 
+    /// Whether handling `msg` would show something: a plot, interactive
+    /// output, a help page, `View()`'s note, or a UI `show_message` (which the
+    /// REPL prints). When another client causes one while the console sits at
+    /// its prompt, the idle pump wakes the main loop for it instead of leaving
+    /// it until the next key press. Hosted, the pump relays these itself.
+    pub fn wants_main_loop(&self, msg: &Message) -> bool {
+        let c = &msg.content;
+        let comm_id = c["comm_id"].as_str();
+        let method = c["data"]["method"].as_str().unwrap_or_default();
+        let on = |comm: &Mutex<Option<String>>| comm_id.is_some() && comm.lock().unwrap().as_deref() == comm_id;
+        match msg.msg_type() {
+            "comm_open" => c["target_name"] == PLOT_COMM_TARGET || c["target_name"] == DATA_EXPLORER_COMM_TARGET,
+            "comm_msg" if on(&self.ui_comm) => {
+                matches!(method, "show_html_file" | "show_url" | "open_with_system" | "show_message")
+            },
+            "comm_msg" if on(&self.help_comm) => method == "show_help",
+            "comm_msg" => {
+                matches!(method, "update" | "show") && comm_id.is_some_and(|id| self.comms.lock().unwrap().contains(id))
+            },
+            _ => false,
+        }
+    }
+
     pub fn handle(&self, msg: &Message) -> PlotEvent {
         let c = &msg.content;
         let comm_id = c["comm_id"].as_str().unwrap_or_default();
@@ -606,6 +629,33 @@ mod tests {
         relay.track_plot("b");
         assert_eq!(*relay.pending_closes.lock().unwrap(), ["a"]);
         assert_eq!(relay.console_comms(), ["b"]);
+    }
+
+    fn comm(msg_type: &str, content: Value) -> Message {
+        Message { header: json!({ "msg_type": msg_type }), parent_header: json!({}), content }
+    }
+
+    #[test]
+    fn wakes_the_main_loop_for_what_it_would_show() {
+        let relay = PlotRelay::new(None);
+        relay.set_ui_comm("ui");
+        relay.set_help_comm("help");
+        relay.track_plot("p");
+        let on = |id: &str, method: &str| comm("comm_msg", json!({ "comm_id": id, "data": { "method": method } }));
+        let wakes = |msg: &Message| relay.wants_main_loop(msg);
+        assert!(wakes(&comm("comm_open", json!({ "comm_id": "q", "target_name": PLOT_COMM_TARGET }))));
+        assert!(wakes(&comm("comm_open", json!({ "comm_id": "d", "target_name": DATA_EXPLORER_COMM_TARGET }))));
+        assert!(!wakes(&comm("comm_open", json!({ "comm_id": "x", "target_name": "other" }))));
+        assert!(wakes(&on("p", "update")));
+        assert!(!wakes(&on("p", "render")));
+        assert!(!wakes(&on("unknown", "update")));
+        assert!(wakes(&on("help", "show_help")));
+        assert!(wakes(&on("ui", "show_url")));
+        assert!(wakes(&on("ui", "show_message")));
+        assert!(!wakes(&on("ui", "prompt_state")));
+        // No comm id never matches a comm.
+        assert!(!wakes(&comm("comm_msg", json!({ "data": { "method": "show_url" } }))));
+        assert!(!PlotRelay::new(None).wants_main_loop(&comm("comm_msg", json!({ "data": { "method": "show_help" } }))));
     }
 
     /// An IDE that accepts the console's hello and then hangs up.
