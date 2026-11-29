@@ -221,7 +221,11 @@ if (-not (Get-Command rustup.exe -ErrorAction SilentlyContinue)) {
     $url = "https://static.rust-lang.org/rustup/dist/$target/rustup-init.exe"
     Invoke-WebRequest $url -OutFile $init -UseBasicParsing
     # static.rust-lang.org publishes the SHA-256 next to each rustup-init.exe.
-    $expected = ((Invoke-WebRequest "$url.sha256" -UseBasicParsing).Content.ToString().Trim() -split '\s+')[0]
+    # Via a file: .Content is a byte[] in Windows PowerShell 5.1 for this URL.
+    $sumFile = "$init.sha256"
+    Invoke-WebRequest "$url.sha256" -OutFile $sumFile -UseBasicParsing
+    $expected = ((Get-Content $sumFile -Raw).Trim() -split '\s+')[0]
+    Remove-Item $sumFile -ErrorAction SilentlyContinue
     $actual = (Get-FileHash $init -Algorithm SHA256).Hash
     if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or $actual -ne $expected) {
         Remove-Item $init -ErrorAction SilentlyContinue
