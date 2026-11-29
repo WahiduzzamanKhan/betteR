@@ -505,7 +505,15 @@ impl Repl {
             // of size 0 would empty it).
             editor = editor.with_history(Box::new(FileBackedHistory::new(0)?));
         } else if let Some(path) = history_path() {
-            editor = editor.with_history(Box::new(FileBackedHistory::with_file(settings.history_size(), path)?));
+            let (history, warning) = open_history(settings.history_size(), path);
+            if let Some(warning) = warning {
+                // The editor is rebuilt after every run; say so once.
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    println!("{}", Color::DarkGray.normal().paint(warning));
+                }
+            }
+            editor = editor.with_history(Box::new(history));
         }
         Ok(editor)
     }
@@ -1278,8 +1286,20 @@ fn terminal_width() -> u16 {
     crossterm::terminal::size().map(|(w, _)| w).unwrap_or(80)
 }
 
+/// Opens the history file, or, if it can't be read or written (invalid UTF-8,
+/// no permission), an in-memory history for the session and a warning.
+fn open_history(size: usize, path: PathBuf) -> (FileBackedHistory, Option<String>) {
+    match FileBackedHistory::with_file(size, path.clone()) {
+        Ok(history) => (history, None),
+        Err(e) => (
+            FileBackedHistory::new(size).expect("an in-memory history"),
+            Some(format!("history file {} can't be used ({e}); history won't be saved this session", path.display())),
+        ),
+    }
+}
+
 fn history_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("BETTER_HISTORY") {
+    if let Some(path) = std::env::var_os("BETTER_HISTORY").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(path));
     }
     let dir = dirs::data_dir()?.join("better");
@@ -1401,8 +1421,24 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        chunk_location, debug_lines_start, is_browser_prompt, short_debug_location, shown_debug_lines, split_top_level,
+        open_history, chunk_location, debug_lines_start, is_browser_prompt, short_debug_location, shown_debug_lines, split_top_level,
     };
+
+    #[test]
+    fn unreadable_history_file_falls_back_to_memory() {
+        let dir = std::env::temp_dir().join(format!("better-history-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.txt");
+        std::fs::write(&bad, [0xff, 0xfe, b'\n']).unwrap();
+        let (_, warning) = open_history(100, bad.clone());
+        assert!(warning.is_some_and(|w| w.contains("bad.txt")));
+        let good = dir.join("good.txt");
+        std::fs::write(&good, "1 + 1\n").unwrap();
+        assert!(open_history(100, good).1.is_none());
+        // A directory can't be opened as a file.
+        assert!(open_history(100, dir.clone()).1.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[cfg(not(windows))]
     #[test]

@@ -553,6 +553,28 @@ check(".Rprofile output shown once (own kernel)",
 t.quit()
 
 
+# A history file that can't be used (invalid UTF-8) or an empty BETTER_HISTORY
+# must not stop the console; the first warns once, the second means "unset".
+bad_history = os.path.join(tempfile.mkdtemp(), "history.txt")
+with open(bad_history, "wb") as f:
+    f.write(b"1 + 1\n\xff\xfe\n")
+t = Term(env={"BETTER_HISTORY": bad_history})
+ok = t.expect("Ctrl-D quits", READY, TOP, timeout=60)
+out = ANSI.sub("", t.raw)
+check("invalid UTF-8 history file: console starts and warns", ok and "history won't be saved" in out, out)
+t.raw = ""
+ok, out = t.run("2 + 2")
+check("invalid UTF-8 history file: warns once, session goes on",
+      ok and "[1] 4" in out and "history won't be saved" not in out, out)
+t.quit()
+
+t = Term(env={"BETTER_HISTORY": ""})
+ok = t.expect("Ctrl-D quits", READY, TOP, timeout=60)
+check("empty BETTER_HISTORY is treated as unset", ok and "history won't be saved" not in ANSI.sub("", t.raw),
+      ANSI.sub("", t.raw))
+t.quit()
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
