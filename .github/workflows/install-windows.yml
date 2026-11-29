@@ -8,6 +8,12 @@ on:
     branches: ['**']
     paths:
       - install.ps1
+      # What the script builds from source.
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - resources/manifest/**
+      - vendor/**
       - .github/workflows/install-windows.yml
   workflow_dispatch:
 
@@ -42,7 +48,8 @@ jobs:
 
       # Without R the script still builds and installs better, and only skips
       # running R, so a missing ARM64 R build doesn't stop the job.
-      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
+      - id: setup-r
+        uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
         continue-on-error: true
         with:
           r-version: release
@@ -65,10 +72,11 @@ jobs:
           powershell -ExecutionPolicy Bypass -File install.ps1 -Yes
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (-not (Test-Path "$env:CARGO_HOME\bin\better.exe")) { throw 'better.exe was not installed into the new CARGO_HOME' }
-          if (-not [Environment]::GetEnvironmentVariable('R_HOME', 'User')) { throw 'R_HOME was not set from the registry' }
+          # Without R (setup-r failed, e.g. no ARM64 build) there is nothing to find.
+          if ('${{ steps.setup-r.outcome }}' -eq 'success' -and -not [Environment]::GetEnvironmentVariable('R_HOME', 'User')) { throw 'R_HOME was not set from the registry' }
 
       - name: install.ps1 leaves R_HOME alone when startup.r_home is configured
-        if: ${{ matrix.fresh }}
+        if: ${{ matrix.fresh && steps.setup-r.outcome == 'success' }}
         shell: powershell
         run: |
           $env:Path = ($env:Path -split ';' | Where-Object { $_ -notmatch '\\R(\\|-)|\\\.cargo\\bin' }) -join ';'

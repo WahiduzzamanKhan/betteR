@@ -5,10 +5,12 @@ On Windows (a ConPTY, as Windows Terminal uses):
        uv run --with pywinpty python tests/pty_smoke.py [path\\to\\better.exe]
 """
 
+import atexit
 import json
 import os
 import queue
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -37,12 +39,64 @@ BROWSE = (READY, r"Browse\[1\]> ")
 
 results = {}
 
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+# Every temp dir lives under one root, removed at exit (atexit runs after an
+# early failure too; the kernels registered below are killed before it).
+TMP_ROOT = tempfile.mkdtemp(prefix="better-smoke-")
+atexit.register(shutil.rmtree, TMP_ROOT, ignore_errors=True)
+KERNELS = []
+
+
+def mkdtemp():
+    return tempfile.mkdtemp(dir=TMP_ROOT)
+
+
+def read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def kill_kernels():
+    for k in KERNELS:
+        if k.poll() is None:
+            k.kill()
+            k.wait()
+
+
+atexit.register(kill_kernels)
+
+
+def start_kernel(cwd):
+    """A standalone kernel (as the extension starts it) in `cwd`; (process, connection file)."""
+    session = mkdtemp()
+    conn = os.path.join(session, "kernel.json")
+    with open(conn, "w") as f:
+        json.dump({**{p: free_port() for p in ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")},
+                   "ip": "127.0.0.1", "key": "smoke", "transport": "tcp", "signature_scheme": "hmac-sha256"}, f)
+    kernel = subprocess.Popen([BIN, "--kernel", "--connection_file", conn, "--log", os.path.join(session, "ark.log")],
+                              cwd=cwd, env=isolated_env())
+    KERNELS.append(kernel)
+    return kernel, conn
+
+
+def wait_for_file(path, timeout=60):
+    """Polls until `path` exists; whether it did."""
+    deadline = time.time() + timeout
+    while time.time() < deadline and not os.path.exists(path):
+        time.sleep(0.1)
+    return os.path.exists(path)
+
 # No run may read or write the user's own config file: each console gets a
 # config path in a fresh temp dir (where its first start writes the template),
 # and `XDG_CONFIG_HOME` points elsewhere too.
 def isolated_env(extra=None):
     # The default config path is under XDG_CONFIG_HOME, or APPDATA on Windows.
-    config_home = tempfile.mkdtemp()
+    config_home = mkdtemp()
     return {**os.environ, "XDG_CONFIG_HOME": config_home, "APPDATA": config_home,
             "BETTER_CONFIG": os.path.join(config_home, "better", "config.toml"), **(extra or {})}
 
@@ -51,7 +105,7 @@ def isolated_env(extra=None):
 SETTINGS = {"startup.inline_plots": "iterm"}
 
 # Records what the console asks the browser to open, instead of opening it.
-OPENED = os.path.join(tempfile.mkdtemp(), "opened.txt")
+OPENED = os.path.join(mkdtemp(), "opened.txt")
 if WINDOWS:
     FAKE_BROWSER = os.path.join(os.path.dirname(OPENED), "browser.cmd")
     with open(FAKE_BROWSER, "w") as f:
@@ -142,7 +196,7 @@ class Term:
 
     def __init__(self, args=(), cwd=None, env=None, kitty=False, settings=SETTINGS):
         self.kitty = kitty
-        env = isolated_env({"BETTER_HISTORY": os.path.join(tempfile.mkdtemp(), "history.txt"),
+        env = isolated_env({"BETTER_HISTORY": os.path.join(mkdtemp(), "history.txt"),
                             "BROWSER": FAKE_BROWSER, **(env or {})})
         args = [a for k, v in settings.items() for a in ("--set", f"{k}={v}")] + list(args)
         self.p = Pty(args, cwd, env)
@@ -377,8 +431,8 @@ t.clear_line()
 
 # Reedline hands the completer the line only up to the cursor, so the
 # string is still open; file paths must be offered anyway.
-paths = tempfile.mkdtemp().replace("\\", "/")
-open(os.path.join(paths, "unique_name.csv"), "w").close()
+paths = mkdtemp().replace("\\", "/")
+Path(paths, "unique_name.csv").touch()
 t.raw = ""
 t.send(f'nchar("{paths}/uniq')
 t.idle(1)
@@ -467,9 +521,9 @@ check("browser() continue returns to top level", ok and "[1] 10" in out, out)
 ok, out = t.run("?mean")
 # The console doesn't wait for the browser, so the record may land a moment later.
 deadline = time.time() + 5
-while time.time() < deadline and "/library/base/html/mean.html" not in (open(OPENED).read() if os.path.exists(OPENED) else ""):
+while time.time() < deadline and "/library/base/html/mean.html" not in (read_text(OPENED) if os.path.exists(OPENED) else ""):
     time.sleep(0.1)
-opened = open(OPENED).read() if os.path.exists(OPENED) else ""
+opened = read_text(OPENED) if os.path.exists(OPENED) else ""
 check("?mean opens the R help page in the browser", ok and "/library/base/html/mean.html" in opened, opened)
 
 # A browser that stays open (Firefox started from here, w3m) must not block the console.
@@ -555,9 +609,10 @@ t.quit()
 # `.Rprofile` output (e.g. renv's "Project loaded"). A console that starts its
 # own kernel sees it live; one attaching to a running kernel (as the VS Code
 # extension's does) gets it replayed from what the kernel recorded at startup.
-project = tempfile.mkdtemp()
+project = mkdtemp()
 with open(os.path.join(project, ".Rprofile"), "w") as f:
-    f.write('cat("profile stdout\\n")\nmessage("profile message")\n')
+    f.write('cat("profile stdout\\n")\nmessage("profile message")\n'
+            f'writeLines("done", {json.dumps(os.path.join(project, "ready").replace(chr(92), "/"))})\n')
 
 t = Term(cwd=project)
 ok = t.expect("Ctrl-D quits", READY, TOP, timeout=60)
@@ -569,7 +624,7 @@ t.quit()
 
 # A history file that can't be used (invalid UTF-8) or an empty BETTER_HISTORY
 # must not stop the console; the first warns once, the second means "unset".
-bad_history = os.path.join(tempfile.mkdtemp(), "history.txt")
+bad_history = os.path.join(mkdtemp(), "history.txt")
 with open(bad_history, "wb") as f:
     f.write(b"1 + 1\n\xff\xfe\n")
 t = Term(env={"BETTER_HISTORY": bad_history})
@@ -589,24 +644,43 @@ check("empty BETTER_HISTORY is treated as unset", ok and "history won't be saved
 t.quit()
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-session = tempfile.mkdtemp(prefix="better-smoke-")
-conn = os.path.join(session, "kernel.json")
-with open(conn, "w") as f:
-    json.dump({**{p: free_port() for p in ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")},
-               "ip": "127.0.0.1", "key": "smoke", "transport": "tcp", "signature_scheme": "hmac-sha256"}, f)
-kernel = subprocess.Popen([BIN, "--kernel", "--connection_file", conn, "--log", os.path.join(session, "ark.log")],
-                          cwd=project, env=isolated_env())
-time.sleep(8)  # well past startup, like the extension's console
+ready = os.path.join(project, "ready")
+if os.path.exists(ready):  # the own-kernel run above wrote it
+    os.remove(ready)
+kernel, conn = start_kernel(project)
+# Past startup, like the extension's console: the profile has run to its end.
+check("the standalone kernel finished its .Rprofile", wait_for_file(ready))
 t = Term(["--connection-file", conn])
 ok = t.expect("Ctrl-D quits", "profile stdout", "profile message", READY, TOP, timeout=60)
 check(".Rprofile output replayed when attaching later", ok, ANSI.sub("", t.raw))
 t.quit()
+
+# `--lsp-stdio` bridges an editor's stdio LSP client to the running kernel's
+# language server: an `initialize` request gets a framed JSON response.
+lsp = subprocess.Popen([BIN, "--lsp-stdio", "-f", conn], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, env=isolated_env())
+KERNELS.append(lsp)  # killed at exit if the check below fails early
+body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}})
+reply = b""
+try:
+    lsp.stdin.write(f"Content-Length: {len(body)}\r\n\r\n{body}".encode())
+    lsp.stdin.flush()
+    # The server may log before it answers: read until the reply arrives.
+    lsp_out = queue.Queue()
+
+    def pump_lsp():
+        while chunk := lsp.stdout.read1(65536):
+            lsp_out.put(chunk)
+
+    threading.Thread(target=pump_lsp, daemon=True).start()
+    deadline = time.time() + 60
+    while b'"capabilities"' not in reply and time.time() < deadline:
+        reply += lsp_out.get(timeout=max(0.1, deadline - time.time()))
+except (OSError, queue.Empty):
+    pass
+check("--lsp-stdio answers an initialize request", reply.startswith(b"Content-Length:") and b'"capabilities"' in reply, reply[:200])
+lsp.kill()
+lsp.wait()
 
 # Hosted by an IDE, as the VS Code extension does: the IDE listens on loopback
 # TCP, and the console proves itself with the token from its environment.
@@ -732,20 +806,20 @@ env = isolated_env()
 del env["BETTER_CONFIG"]
 config = os.path.join(env["XDG_CONFIG_HOME"], "better", "config.toml")
 r = piped("1 + 1", env=env)
-written = open(config).read() if os.path.exists(config) else ""
+written = read_text(config) if os.path.exists(config) else ""
 check("first start writes the config template", r.returncode == 0 and all(l in written for l in TEMPLATE_LINES),
       (r.returncode, r.stderr[-300:], written))
 with open(config, "w") as f:
     f.write("[completion]\nmin_chars = 3\n")
 r = piped("1 + 1", env=env)
-check("a second start leaves an edited config alone", open(config).read() == "[completion]\nmin_chars = 3\n",
-      open(config).read())
+check("a second start leaves an edited config alone", read_text(config) == "[completion]\nmin_chars = 3\n",
+      read_text(config))
 
 r = subprocess.run([BIN, "--reset-config", "--yes"], capture_output=True, text=True, env=env, timeout=30)
 backup = config + ".bak"
 check("--reset-config --yes writes the template and keeps a .bak",
-      r.returncode == 0 and all(l in open(config).read() for l in TEMPLATE_LINES)
-      and open(backup).read() == "[completion]\nmin_chars = 3\n" and backup in r.stdout,
+      r.returncode == 0 and all(l in read_text(config) for l in TEMPLATE_LINES)
+      and read_text(backup) == "[completion]\nmin_chars = 3\n" and backup in r.stdout,
       (r.returncode, r.stdout, r.stderr))
 
 # startup.r_home reaches the kernel the console starts (it can't start R there).
@@ -805,7 +879,7 @@ check("the console exits 1 when R crashes", crashed and status == 1, (status, AN
 # renv restore) is waited for, with a note, and Ctrl-C gives up.
 def slow_profile(seconds, marker):
     """A project whose `.Rprofile` prints `marker`, records R's pid, then sleeps."""
-    project = tempfile.mkdtemp()
+    project = mkdtemp()
     pid_file = os.path.join(project, "r.pid")
     with open(os.path.join(project, ".Rprofile"), "w") as f:
         f.write(f"writeLines(as.character(Sys.getpid()), {json.dumps(pid_file)})\n"
@@ -836,7 +910,7 @@ check("Ctrl-C during a slow .Rprofile gives up, exit 130",
       ok and gave_up and status == INTERRUPTED and "slow profile done" not in out
       and time.time() - start < 20, (status, out[-400:]))
 if not WINDOWS:
-    r_pid = int(open(pid_file).read().strip())
+    r_pid = int(read_text(pid_file).strip())
     deadline = time.time() + 10
     while process_alive(r_pid) and time.time() < deadline:
         time.sleep(0.2)
@@ -848,10 +922,10 @@ if not WINDOWS:
 if not WINDOWS:
     for sig in (signal.SIGTERM, signal.SIGKILL):
         project, pid_file = slow_profile(120, "killed profile")
-        tmp = tempfile.mkdtemp()
+        tmp = mkdtemp()
         t = Term(cwd=project, env={"TMPDIR": tmp})
         ok = t.expect("killed profile", "waiting for R to start", timeout=60)
-        r_pid = int(open(pid_file).read().strip())
+        r_pid = int(read_text(pid_file).strip())
         had_key = any(os.path.exists(os.path.join(tmp, d, "kernel.json")) for d in os.listdir(tmp))
         os.kill(t.p.pid, sig)
         deadline = time.time() + 15
@@ -865,13 +939,7 @@ if not WINDOWS:
 # Hosted (`--connection-file --ide`, as the VS Code extension runs it), with
 # a profile slower than the comms' old 30 s of timeouts put together.
 project, _ = slow_profile(40, "slow hosted profile")
-session = tempfile.mkdtemp(prefix="better-smoke-")
-conn = os.path.join(session, "kernel.json")
-with open(conn, "w") as f:
-    json.dump({**{p: free_port() for p in ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")},
-               "ip": "127.0.0.1", "key": "smoke", "transport": "tcp", "signature_scheme": "hmac-sha256"}, f)
-kernel = subprocess.Popen([BIN, "--kernel", "--connection_file", conn, "--log", os.path.join(session, "ark.log")],
-                          cwd=project, env=isolated_env())
+kernel, conn = start_kernel(project)
 with socket.socket() as server:
     server.bind(("127.0.0.1", 0))
     server.listen(1)
