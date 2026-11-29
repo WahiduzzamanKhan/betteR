@@ -102,8 +102,7 @@ pub fn spawn(
     log_file: Option<PathBuf>,
     settings: &Config,
 ) -> Result<(SpawnedKernel, ConnectionInfo)> {
-    let dir = std::env::temp_dir().join(format!("better-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let dir = private_dir().context("creating the kernel's temporary directory")?;
 
     let info = ConnectionInfo {
         shell_port: free_port()?,
@@ -164,6 +163,23 @@ pub fn spawn(
     ))
 }
 
+/// A new directory under the system temp dir for the session's files, with a
+/// random name, created atomically and accessible only by its owner (mode 0700
+/// on Unix; on Windows, `%TEMP%` is in the user's profile). A fixed name such
+/// as `better-<pid>` could be created in advance by another user of a shared
+/// `/tmp`, who would then control the files in it.
+///
+/// It isn't deleted automatically: `SpawnedKernel`'s `Drop` removes it once
+/// it's empty, so an ark log kept after a crash survives for debugging.
+fn private_dir() -> std::io::Result<PathBuf> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("better-");
+    // tempfile's default is 0777 less the umask, usually 0755.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    Ok(builder.tempdir()?.keep())
+}
+
 /// The connection file holds the HMAC key, so keep it owner-readable only.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
@@ -171,13 +187,76 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Creates (or truncates) `path` for writing, readable only by its owner.
-/// On Unix that takes mode 0600. On Windows, files under `%TEMP%` (in the
-/// user's profile) are already private to the user.
+/// Creates `path` for writing, readable only by its owner. Fails if anything,
+/// a symlink included, already exists at `path`, so it never writes through a
+/// link someone else planted. On Unix the file gets mode 0600. On Windows,
+/// files under `%TEMP%` (in the user's profile) are already private to the user.
 pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_dirs_are_new_and_distinct() {
+        let a = private_dir().unwrap();
+        let b = private_dir().unwrap();
+        assert_ne!(a, b);
+        for dir in [&a, &b] {
+            assert!(dir.is_dir());
+            assert!(dir.file_name().unwrap().to_str().unwrap().starts_with("better-"));
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        }
+        std::fs::remove_dir(&a).unwrap();
+        std::fs::remove_dir(&b).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir().unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn create_private_refuses_an_existing_file() {
+        let dir = private_dir().unwrap();
+        let path = dir.join("kernel.json");
+        write_private(&path, b"first").unwrap();
+        assert!(create_private(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_does_not_follow_symlinks() {
+        let dir = private_dir().unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, b"keep me").unwrap();
+        let link = dir.join("kernel.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(create_private(&link).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+        // A dangling link is refused too, rather than creating its target.
+        let dangling = dir.join("ark.startup.jsonl");
+        std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+        assert!(create_private(&dangling).is_err());
+        assert!(!dir.join("missing").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

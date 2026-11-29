@@ -69,6 +69,18 @@ fn sign(key: Option<&[u8]>, parts: &[&[u8]]) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// Checks a hex `signature` against the HMAC of `parts`, in constant time.
+fn verify(key: &[u8], parts: &[&[u8]], signature: &[u8]) -> Result<()> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    for p in parts {
+        mac.update(p);
+    }
+    let Ok(expected) = hex::decode(signature) else {
+        bail!("invalid message signature");
+    };
+    mac.verify_slice(&expected).map_err(|_| anyhow::anyhow!("invalid message signature"))
+}
+
 /// Parses (and, with a key, verifies) a multipart Jupyter message.
 fn decode(frames: &[Vec<u8>], key: Option<&[u8]>) -> Result<Message> {
     let Some(delim) = frames.iter().position(|f| f == DELIMITER) else {
@@ -78,8 +90,8 @@ fn decode(frames: &[Vec<u8>], key: Option<&[u8]>) -> Result<Message> {
         bail!("malformed Jupyter message: too few frames");
     }
     let [signature, header, parent, metadata, content] = [1, 2, 3, 4, 5].map(|i| &frames[delim + i]);
-    if key.is_some() && sign(key, &[header, parent, metadata, content]).as_bytes() != signature.as_slice() {
-        bail!("invalid message signature");
+    if let Some(key) = key {
+        verify(key, &[header, parent, metadata, content], signature)?;
     }
     Ok(Message {
         header: serde_json::from_slice(header)?,
@@ -393,4 +405,52 @@ fn spawn_heartbeat(ctx: zmq::Context, endpoint: String, alive: Arc<AtomicBool>) 
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &[u8] = b"secret";
+
+    fn frames(signature: &str) -> Vec<Vec<u8>> {
+        let [header, parent, metadata, content] = [r#"{"msg_type":"status"}"#, "{}", "{}", r#"{"execution_state":"idle"}"#];
+        vec![
+            b"<IDS|MSG>".to_vec(),
+            signature.as_bytes().to_vec(),
+            header.as_bytes().to_vec(),
+            parent.as_bytes().to_vec(),
+            metadata.as_bytes().to_vec(),
+            content.as_bytes().to_vec(),
+        ]
+    }
+
+    fn signed() -> Vec<Vec<u8>> {
+        let unsigned = frames("");
+        let parts: Vec<&[u8]> = unsigned[2..].iter().map(Vec::as_slice).collect();
+        frames(&sign(Some(KEY), &parts))
+    }
+
+    #[test]
+    fn accepts_a_valid_signature() {
+        let msg = decode(&signed(), Some(KEY)).unwrap();
+        assert_eq!(msg.msg_type(), "status");
+    }
+
+    #[test]
+    fn rejects_a_bad_signature() {
+        let good = signed();
+        let sig = String::from_utf8(good[1].clone()).unwrap();
+        // Same length, last hex digit changed.
+        let flipped = format!("{}{}", &sig[..sig.len() - 1], if sig.ends_with('0') { '1' } else { '0' });
+        for bad in [flipped.as_str(), "", "not hex", &sig[..sig.len() - 2]] {
+            assert!(decode(&frames(bad), Some(KEY)).is_err(), "accepted {bad:?}");
+        }
+        assert!(decode(&good, Some(b"other key")).is_err());
+    }
+
+    #[test]
+    fn skips_verification_without_a_key() {
+        assert!(decode(&frames(""), None).is_ok());
+    }
 }
