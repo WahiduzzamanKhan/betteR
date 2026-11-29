@@ -73,6 +73,8 @@ pub fn run() -> Result<()> {
     ark::logger::init(log_file.as_deref(), None);
     ark::traps::register_trap_handlers();
     ark::panic::install();
+    #[cfg(unix)]
+    crate::kernel::exit_when_parent_dies(std::path::Path::new(&connection_file));
 
     let (connection, registration) = amalthea::kernel::read_connection(&connection_file);
     // Before R starts, so `.Rprofile` output is caught for consoles that attach later.

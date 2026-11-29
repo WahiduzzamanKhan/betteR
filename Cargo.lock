@@ -523,6 +523,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "signal-hook",
  "streaming-iterator",
  "tempfile",
  "toml 1.2.1+spec-1.1.0",

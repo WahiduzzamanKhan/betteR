@@ -114,14 +114,94 @@ impl Drop for SpawnedKernel {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        let _ = std::fs::remove_file(&self.connection_file);
-        let _ = std::fs::remove_file(crate::startup::path_for(&self.connection_file));
+        remove_session_files(&self.connection_file, &self.dir);
         if self.auto_log && self.clean_exit {
             let _ = std::fs::remove_file(&self.log_file);
+            let _ = std::fs::remove_dir(&self.dir);
         }
-        // Only removed if empty, i.e. a kept log survives for debugging.
-        let _ = std::fs::remove_dir(&self.dir);
     }
+}
+
+/// Removes the connection file (which holds the HMAC key) and, if it's then
+/// empty, the session directory: a kept ark log survives for debugging.
+fn remove_session_files(connection_file: &Path, dir: &Path) {
+    let _ = std::fs::remove_file(connection_file);
+    // Defensive: a console-spawned built-in kernel never writes one, but a
+    // separate `--ark` build might.
+    let _ = std::fs::remove_file(crate::startup::path_for(connection_file));
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// The environment variable that tells a built-in kernel which console started it.
+pub const PARENT_PID_VAR: &str = "BETTER_PARENT_PID";
+
+#[cfg(unix)]
+impl SpawnedKernel {
+    /// Makes SIGTERM and SIGHUP end the console the way a dropped kernel does:
+    /// the kernel is killed and the connection file removed. Without it the
+    /// default action ends the console at once, `Drop` never runs, and R stays
+    /// running with its HMAC key on disk. (A SIGKILLed console is covered by
+    /// [`exit_when_parent_dies`] in the kernel.)
+    pub fn exit_on_termination(&self) -> Result<()> {
+        use signal_hook::consts::{SIGHUP, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP])?;
+        let pid = self.child.id();
+        let connection_file = self.connection_file.clone();
+        let dir = self.dir.clone();
+        std::thread::Builder::new().name("termination".into()).spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                // SAFETY: plain syscall on a child of this process.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                remove_session_files(&connection_file, &dir);
+                std::process::exit(128 + signal);
+            }
+        })?;
+        Ok(())
+    }
+}
+
+/// For the built-in kernel: ends it, removing the connection file, on SIGHUP or
+/// SIGTERM and once the console that started it (named in [`PARENT_PID_VAR`])
+/// is gone. ark only
+/// watches its parent on Linux, so a console that was killed outright would
+/// otherwise leave R running on macOS.
+#[cfg(unix)]
+pub fn exit_when_parent_dies(connection_file: &Path) {
+    let Some(parent) = std::env::var(PARENT_PID_VAR).ok().and_then(|v| v.parse::<libc::pid_t>().ok()) else {
+        return;
+    };
+    let connection_file = connection_file.to_path_buf();
+    // Closing the console's terminal hangs up the kernel too, and a plain
+    // SIGTERM is the other way a kernel is ended from outside.
+    if let Ok(mut signals) =
+        signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP, signal_hook::consts::SIGTERM])
+    {
+        let connection_file = connection_file.clone();
+        let _ = std::thread::Builder::new().name("kernel-termination".into()).spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                if let Some(dir) = connection_file.parent() {
+                    remove_session_files(&connection_file, dir);
+                }
+                // SAFETY: ends the process without running R's or ark's exit handlers.
+                unsafe { libc::_exit(128 + signal) };
+            }
+        });
+    }
+    let _ = std::thread::Builder::new().name("parent-watch".into()).spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            // SAFETY: signal 0 only checks that the process exists.
+            let gone = unsafe { libc::kill(parent, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if gone {
+                if let Some(dir) = connection_file.parent() {
+                    remove_session_files(&connection_file, dir);
+                }
+                // SAFETY: ends the process without running R's or ark's exit handlers.
+                unsafe { libc::_exit(1) };
+            }
+        }
+    });
 }
 
 /// The program that runs the R kernel: by default this very binary in
@@ -149,6 +229,7 @@ impl KernelProgram {
                 // `.Rprofile` output live. A recorder would subscribe first and
                 // start R before the console is listening.
                 cmd.args(["--kernel", "--no-startup-record"]);
+                cmd.env(PARENT_PID_VAR, std::process::id().to_string());
                 cmd
             },
             Self::External(path) => Command::new(path),
@@ -166,6 +247,28 @@ pub fn spawn(
     settings: &Config,
 ) -> Result<(SpawnedKernel, ConnectionInfo)> {
     let dir = private_dir().context("creating the kernel's temporary directory")?;
+    spawn_in(dir, program, log_file, settings)
+}
+
+/// [`spawn`] in `dir`, which is cleaned up if the kernel doesn't start.
+fn spawn_in(
+    dir: PathBuf,
+    program: &KernelProgram,
+    log_file: Option<PathBuf>,
+    settings: &Config,
+) -> Result<(SpawnedKernel, ConnectionInfo)> {
+    start(dir.clone(), program, log_file, settings).inspect_err(|_| {
+        // No `SpawnedKernel` exists to clean up: don't leave the key behind.
+        remove_session_files(&dir.join("kernel.json"), &dir);
+    })
+}
+
+fn start(
+    dir: PathBuf,
+    program: &KernelProgram,
+    log_file: Option<PathBuf>,
+    settings: &Config,
+) -> Result<(SpawnedKernel, ConnectionInfo)> {
 
     let info = ConnectionInfo {
         shell_port: free_port()?,
@@ -287,6 +390,17 @@ mod tests {
         let access_violation = 0xC000_0005_u32 as i32;
         let expected = if cfg!(windows) { SessionEnd::Crashed } else { SessionEnd::Quit(access_violation) };
         assert_eq!(SessionEnd::classify(Some(access_violation), false, || false), expected);
+    }
+
+    #[test]
+    fn a_failed_spawn_leaves_nothing_behind() {
+        // A file that exists but can't be executed.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let program = KernelProgram::from_flag(Some(file.path().to_path_buf())).unwrap();
+        let dir = private_dir().unwrap();
+        let config = Config::load(None, &[]);
+        assert!(spawn_in(dir.clone(), &program, None, &config).is_err());
+        assert!(!dir.exists(), "left behind: {:?}", std::fs::read_dir(&dir).map(|d| d.count()));
     }
 
     #[test]

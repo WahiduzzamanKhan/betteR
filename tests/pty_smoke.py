@@ -842,6 +842,26 @@ if not WINDOWS:
         time.sleep(0.2)
     check("Ctrl-C during startup ends the R session", not process_alive(r_pid), r_pid)
 
+# A console that is killed (#19) takes R with it and leaves no connection file
+# (it holds the HMAC key). SIGTERM is handled; SIGKILL can't be, so the kernel
+# notices that its console is gone. Not on Windows, which has neither signal.
+if not WINDOWS:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        project, pid_file = slow_profile(120, "killed profile")
+        tmp = tempfile.mkdtemp()
+        t = Term(cwd=project, env={"TMPDIR": tmp})
+        ok = t.expect("killed profile", "waiting for R to start", timeout=60)
+        r_pid = int(open(pid_file).read().strip())
+        had_key = any(os.path.exists(os.path.join(tmp, d, "kernel.json")) for d in os.listdir(tmp))
+        os.kill(t.p.pid, sig)
+        deadline = time.time() + 15
+        while process_alive(r_pid) and time.time() < deadline:
+            time.sleep(0.2)
+        left = [d for d in os.listdir(tmp) if os.path.exists(os.path.join(tmp, d, "kernel.json"))]
+        check(f"{sig.name} on the console ends R and removes the connection file",
+              ok and had_key and not process_alive(r_pid) and not left, (r_pid, left))
+        t.p.p.close(force=True)
+
 # Hosted (`--connection-file --ide`, as the VS Code extension runs it), with
 # a profile slower than the comms' old 30 s of timeouts put together.
 project, _ = slow_profile(40, "slow hosted profile")
