@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use nu_ansi_term::{Color, Style};
@@ -260,7 +260,13 @@ pub struct Docs {
     pub help: HashMap<String, Help>,
     /// The [`Generation`] `help` was fetched in.
     pub generation: u64,
+    /// When help for an item last failed to arrive (a timeout, an error). Such
+    /// items aren't kept in `help`, and are asked again only after a pause.
+    pub help_failed: HashMap<String, Instant>,
 }
+
+/// How long to wait before asking again for an answer that failed.
+const RETRY_AFTER: Duration = Duration::from_secs(3);
 
 impl Docs {
     /// Records the items behind new suggestions, dropping help fetched before
@@ -268,6 +274,7 @@ impl Docs {
     pub fn set_items(&mut self, items: Vec<Value>, generation: u64) {
         if self.generation != generation {
             self.help.clear();
+            self.help_failed.clear();
             self.generation = generation;
         }
         self.items = items;
@@ -398,37 +405,53 @@ impl<M: Menu> CompletionMenu<M> {
         let item = {
             let docs = self.docs.lock().unwrap();
             match docs.items.get(selected) {
-                Some(item) if !docs.help.contains_key(&doc_key(item)) => item.clone(),
+                Some(item)
+                    if !docs.help.contains_key(&doc_key(item))
+                        && docs.help_failed.get(&doc_key(item)).is_none_or(|at| at.elapsed() >= RETRY_AFTER) =>
+                {
+                    item.clone()
+                },
                 _ => return,
             }
         };
         let namespace = namespace_before(editor.get_buffer(), self.inner.get_values()[selected].span.start);
         let help = self.help_for(&item, namespace.as_deref());
-        // Kept even when empty, so nothing is asked twice.
-        self.docs.lock().unwrap().help.insert(doc_key(&item), help);
+        let mut docs = self.docs.lock().unwrap();
+        match help {
+            // Kept even when empty (an answer: there's no help), so nothing is
+            // asked twice. A failure (timeout, error) isn't an answer: it's
+            // asked again after a pause.
+            Some(help) => {
+                docs.help_failed.remove(&doc_key(&item));
+                docs.help.insert(doc_key(&item), help);
+            },
+            None => {
+                docs.help_failed.insert(doc_key(&item), Instant::now());
+            },
+        }
     }
 
     /// The help for `item`: from its help page if it has one, with its
     /// signature in place of a usage it doesn't list (functions only).
-    fn help_for(&self, item: &Value, namespace: Option<&str>) -> Help {
+    fn help_for(&self, item: &Value, namespace: Option<&str>) -> Option<Help> {
         let label = item["label"].as_str().unwrap_or_default();
-        let resolved = self.backend.resolve(item, RESOLVE_TIMEOUT).ok();
-        let markdown = resolved.as_ref().and_then(|r| {
-            r["documentation"]["value"].as_str().or_else(|| r["documentation"].as_str()).map(str::to_string)
-        });
+        let resolved = self.backend.resolve(item, RESOLVE_TIMEOUT).ok()?;
+        let markdown = resolved["documentation"]["value"]
+            .as_str()
+            .or_else(|| resolved["documentation"].as_str())
+            .map(str::to_string);
         let help = markdown.as_deref().map(|md| help_from_markdown(label, md)).unwrap_or_default();
         let is_function = matches!(item["kind"].as_u64(), Some(2 | 3));
         if !is_function || help.has_usage {
-            return help;
+            return Some(help);
         }
         // No usage on a help page (a function defined in the session, an S3
         // method listed under its generic): ask for its signature instead.
         let call = format!("{}{label}()", namespace.map(|ns| format!("{ns}::")).unwrap_or_default());
-        let signature = self
-            .backend
-            .signature(&call, call.len() - 1, RESOLVE_TIMEOUT)
-            .ok()
-            .and_then(|h| h["signatures"][0]["label"].as_str().map(str::to_string))
+        let signature = self.backend.signature(&call, call.len() - 1, RESOLVE_TIMEOUT).ok()?;
+        let signature = signature["signatures"][0]["label"]
+            .as_str()
+            .map(str::to_string)
             // ark labels the signature with the call as written: drop the `pkg::`.
             .map(|label| {
                 label
@@ -436,7 +459,7 @@ impl<M: Menu> CompletionMenu<M> {
                     .filter(|(ns, _)| !ns.contains('('))
                     .map_or(label.clone(), |(_, rest)| rest.trim_start_matches(':').to_string())
             });
-        help.with_usage(signature.as_slice())
+        Some(help.with_usage(signature.as_slice()))
     }
 
     /// Lays out the selected suggestion's help beside the list: on the right
@@ -620,11 +643,13 @@ pub struct SignatureLine {
     generation: Generation,
     /// What the last lookup was for, and ark's answer.
     cache: Option<(String, Option<Value>)>,
+    /// The key of a lookup that failed, and when: asked again after a pause.
+    failed: Option<(String, Instant)>,
 }
 
 impl SignatureLine {
     pub fn new(backend: CompletionBackend, generation: Generation) -> Self {
-        Self { backend, generation, cache: None }
+        Self { backend, generation, cache: None, failed: None }
     }
 }
 
@@ -646,8 +671,22 @@ impl StatusLine for SignatureLine {
             // ark only finds a call that's closed, as it always is in an editor
             // that pairs brackets; at the prompt it's usually still open.
             let closed = close_brackets(line);
-            let help = self.backend.signature(&closed, pos, SIGNATURE_TIMEOUT).ok().filter(|h| !h.is_null());
-            self.cache = Some((key, help));
+            let recently_failed = self.failed.as_ref().is_some_and(|(k, at)| *k == key && at.elapsed() < RETRY_AFTER);
+            if recently_failed {
+                return String::new();
+            }
+            // Only an answer is kept; a failure (timeout, error) is asked again later.
+            match self.backend.signature(&closed, pos, SIGNATURE_TIMEOUT) {
+                Ok(help) => {
+                    self.failed = None;
+                    self.cache = Some((key, Some(help).filter(|h| !h.is_null())));
+                },
+                Err(_) => {
+                    self.cache = None;
+                    self.failed = Some((key, Instant::now()));
+                    return String::new();
+                },
+            }
         }
         let Some(help) = self.cache.as_ref().and_then(|(_, h)| h.as_ref()) else {
             return String::new();
@@ -750,6 +789,16 @@ mod tests {
         docs.set_items(vec![item.clone()], 1);
         assert!(docs.help.is_empty(), "a new generation drops it");
         assert_eq!(docs.items, vec![item]);
+    }
+
+    #[test]
+    fn failed_help_is_asked_again_only_after_a_pause() {
+        let item = json!({ "label": "f" });
+        let mut docs = Docs::default();
+        docs.help_failed.insert(doc_key(&item), Instant::now());
+        assert!(docs.help_failed.get(&doc_key(&item)).is_some_and(|at| at.elapsed() < RETRY_AFTER));
+        docs.set_items(vec![item.clone()], 1);
+        assert!(docs.help_failed.is_empty(), "a new generation forgets failures");
     }
 
     #[test]
