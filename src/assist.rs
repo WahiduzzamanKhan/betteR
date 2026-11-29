@@ -14,6 +14,7 @@ use reedline::{
     ReedlineEvent, ReedlineRawEvent, StatusLine, Suggestion,
 };
 use serde_json::Value;
+use unicode_width::UnicodeWidthChar;
 
 use crate::help_box::{beside, help_from_markdown, render_box, visible_width, wrap, Help, Side, Span, BOX_FRAME};
 use crate::lsp::{kind_label, CompletionBackend};
@@ -335,8 +336,11 @@ struct HelpBox {
 
 /// Widest the help box gets, border included.
 const HELP_MAX_WIDTH: usize = 76;
-/// Narrower than this, there's no room for a useful help box.
-const HELP_MIN_WIDTH: usize = 28;
+/// The help box goes right of the list when at least this much room is left
+/// there, else on whichever side has more.
+const PREFER_RIGHT_WIDTH: usize = 28;
+/// Narrower than this (border included), there's no room for a useful help box.
+const MIN_BOX_WIDTH: usize = 20;
 /// Tallest the help box gets, border included.
 const HELP_MAX_ROWS: usize = 16;
 
@@ -461,13 +465,13 @@ impl<M: Menu> CompletionMenu<M> {
         let screen = painter.screen_width() as usize;
         let room_right = screen.saturating_sub(right_edge + 1);
         let room_left = indent.saturating_sub(1);
-        let (side, room) = if room_right >= HELP_MIN_WIDTH || room_right >= room_left {
+        let (side, room) = if room_right >= PREFER_RIGHT_WIDTH || room_right >= room_left {
             (Side::Right, room_right)
         } else {
             (Side::Left, room_left)
         };
         let width = room.min(HELP_MAX_WIDTH);
-        if width < HELP_MIN_WIDTH.min(16) + BOX_FRAME {
+        if width < MIN_BOX_WIDTH {
             return;
         }
         let lines = wrap(&help, width - BOX_FRAME);
@@ -668,14 +672,35 @@ pub fn render_signature(help: &Value, columns: usize, color: bool) -> String {
         .and_then(|p| parameter_range(label, &p["label"]));
 
     let chars: Vec<(usize, char)> = label.char_indices().collect();
-    let width = columns.saturating_sub(1).max(10);
+    let widths: Vec<usize> = chars.iter().map(|&(_, c)| c.width().unwrap_or(0)).collect();
+    let width = columns.saturating_sub(1);
     let (mut first, mut last) = (0, chars.len());
-    if chars.len() > width {
+    if widths.iter().sum::<usize>() > width {
+        if width < 3 {
+            return String::new();
+        }
         // Keep the active parameter in view, leaving room for an ellipsis at each end.
-        let window = width - 2;
+        let budget = width - 2;
         let focus = range.map_or(0, |(s, _)| chars.iter().position(|&(b, _)| b >= s).unwrap_or(0));
-        first = focus.saturating_sub(window / 3).min(chars.len() - window);
-        last = first + window;
+        let mut before = 0;
+        first = focus;
+        while first > 0 && before + widths[first - 1] <= budget / 3 {
+            first -= 1;
+            before += widths[first];
+        }
+        let mut used = 0;
+        last = first;
+        while last < chars.len() && used + widths[last] <= budget {
+            used += widths[last];
+            last += 1;
+        }
+        // Reached the end: no trailing ellipsis, so use the space to show more before.
+        if last == chars.len() {
+            while first > 0 && used + widths[first - 1] <= budget {
+                first -= 1;
+                used += widths[first];
+            }
+        }
     }
     let text = |from: usize, to: usize| -> String { chars[from..to].iter().map(|&(_, c)| c).collect() };
     let at = |byte: usize| chars.iter().position(|&(b, _)| b >= byte).unwrap_or(chars.len()).clamp(first, last);
@@ -786,6 +811,30 @@ mod tests {
         // Too narrow: shortened, but the active parameter stays visible.
         let narrow = render_signature(&help, 20, false);
         assert!(narrow.starts_with('…') && narrow.contains("na.rm"), "{narrow:?}");
-        assert!(narrow.chars().count() <= 20, "{narrow:?}");
+        assert!(unicode_width::UnicodeWidthStr::width(narrow.as_str()) <= 19, "{narrow:?}");
+    }
+
+    #[test]
+    fn signature_fits_by_display_width() {
+        let help = json!({
+            "signatures": [{
+                "label": "f(名前 = 1, 値段 = 2, 説明 = 3, 備考 = 4)",
+                "parameters": [{"label": "名前 = 1"}, {"label": "値段 = 2"}, {"label": "説明 = 3"}, {"label": "備考 = 4"}],
+                "activeParameter": 2,
+            }],
+        });
+        for columns in [3, 4, 5, 8, 12, 20, 25, 31, 80] {
+            let line = render_signature(&help, columns, false);
+            assert!(unicode_width::UnicodeWidthStr::width(line.as_str()) <= columns.saturating_sub(1), "{columns}: {line:?} is {} wide", unicode_width::UnicodeWidthStr::width(line.as_str()));
+        }
+        let line = render_signature(&help, 25, false);
+        assert!(line.contains("説明"), "{line:?}");
+        // The colour codes don't count.
+        let colored = render_signature(&help, 25, true);
+        assert!(crate::help_box::visible_width(&colored) <= 24, "{colored:?}");
+        // Narrower than a window can be: nothing, not an overflow.
+        assert_eq!(render_signature(&help, 2, false), "");
+        let ascii = json!({"signatures": [{"label": "mean(x, trim = 0)"}]});
+        assert!(unicode_width::UnicodeWidthStr::width(render_signature(&ascii, 5, false).as_str()) <= 4);
     }
 }
