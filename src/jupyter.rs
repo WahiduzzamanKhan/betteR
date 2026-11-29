@@ -301,9 +301,9 @@ impl KernelClient {
     /// one only queues behind the first.
     ///
     /// `timeout`: `None` waits as long as `abort` allows. `abort` is polled
-    /// between messages and fails startup with its error. Unrelated IOPub
-    /// messages that arrive meanwhile, such as `.Rprofile` output (which has
-    /// no parent request), go to `on_other`.
+    /// between messages and fails startup with its error. Other IOPub
+    /// messages that arrive meanwhile, such as `.Rprofile` output, go to
+    /// `on_other`.
     pub fn wait_ready(
         &self,
         timeout: Option<Duration>,
@@ -333,21 +333,21 @@ impl KernelClient {
             let Some((channel, msg)) = self.poll(&[Channel::Shell, Channel::Iopub], Duration::from_millis(50))? else {
                 continue;
             };
-            if !msg.parent_id().is_some_and(|id| sent.iter().any(|s| s == id)) {
-                if channel == Channel::Iopub {
-                    on_other(msg);
-                }
-                continue;
-            }
+            let ours = msg.parent_id().is_some_and(|id| sent.iter().any(|s| s == id));
             match channel {
-                Channel::Shell => {
+                Channel::Shell if ours => {
                     reply = Some(msg.content);
                     // The shell is answering: if IOPub missed this request's
                     // status (a subscription still connecting), ask again soon.
                     retry = FIRST_RETRY;
                     next_send = next_send.min(Instant::now() + FIRST_RETRY);
                 },
-                _ => iopub = true,
+                Channel::Iopub if ours && msg.msg_type() == "status" => iopub = true,
+                // Ark names the shell request in progress as the parent of
+                // whatever it prints, so `.Rprofile` output, which runs while
+                // later requests are answered, can name one of ours.
+                Channel::Iopub => on_other(msg),
+                _ => {},
             }
             if iopub && let Some(reply) = reply.take() {
                 return Ok(reply);
@@ -475,5 +475,71 @@ mod tests {
     #[test]
     fn skips_verification_without_a_key() {
         assert!(decode(&frames(""), None).is_ok());
+    }
+
+    /// A kernel that answers each `kernel_info_request` as ark does when
+    /// `.Rprofile` prints while it answers: output whose parent is that
+    /// request, then busy, idle and the reply.
+    fn fake_kernel() -> ConnectionInfo {
+        let ctx = zmq::Context::new();
+        let shell = ctx.socket(zmq::ROUTER).unwrap();
+        let iopub = ctx.socket(zmq::PUB).unwrap();
+        for s in [&shell, &iopub] {
+            s.set_linger(0).unwrap();
+            s.bind("tcp://127.0.0.1:*").unwrap();
+        }
+        let port = |s: &zmq::Socket| s.get_last_endpoint().unwrap().unwrap().rsplit(':').next().unwrap().parse().unwrap();
+        let info = ConnectionInfo {
+            shell_port: port(&shell),
+            iopub_port: port(&iopub),
+            // Unused by `wait_ready`; nothing listens there.
+            stdin_port: free_port(),
+            control_port: free_port(),
+            hb_port: free_port(),
+            ip: "127.0.0.1".into(),
+            key: String::new(),
+            transport: "tcp".into(),
+            signature_scheme: "hmac-sha256".into(),
+            kernel_name: None,
+        };
+        std::thread::spawn(move || {
+            let _ctx = ctx;
+            loop {
+                let Ok(frames) = shell.recv_multipart(0) else { return };
+                let delim = frames.iter().position(|f| f == DELIMITER).unwrap();
+                let parent = frames[delim + 2].clone();
+                let message = |msg_type: &str, content: Value| -> Vec<Vec<u8>> {
+                    let header = json!({ "msg_id": uuid::Uuid::new_v4().to_string(), "msg_type": msg_type });
+                    let [header, content] = [header, content].map(|v| serde_json::to_vec(&v).unwrap());
+                    vec![DELIMITER.to_vec(), vec![], header, parent.clone(), b"{}".to_vec(), content]
+                };
+                let publish = |frames: Vec<Vec<u8>>| iopub.send_multipart(frames, 0).unwrap();
+                publish(message("stream", json!({ "name": "stdout", "text": "profile output\n" })));
+                publish(message("status", json!({ "execution_state": "busy" })));
+                publish(message("status", json!({ "execution_state": "idle" })));
+                let mut reply = vec![frames[0].clone()];
+                reply.extend(message("kernel_info_reply", json!({ "status": "ok" })));
+                shell.send_multipart(reply, 0).unwrap();
+            }
+        });
+        info
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn wait_ready_passes_on_output_that_names_its_request() {
+        let client = KernelClient::connect(&fake_kernel()).unwrap();
+        let mut other = Vec::new();
+        let reply = client
+            .wait_ready(Some(Duration::from_secs(20)), || None, |msg| other.push(msg))
+            .unwrap();
+        assert_eq!(reply["status"], "ok");
+        // IOPub may miss the first answers while it subscribes, but not the
+        // one that made `wait_ready` return.
+        assert!(other.iter().any(|m| m.msg_type() == "stream"), "{other:?}");
+        assert!(other.iter().all(|m| m.msg_type() != "status" || m.parent_id().is_none()), "{other:?}");
     }
 }
