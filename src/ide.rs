@@ -27,6 +27,17 @@
 //! plot requests (`plot_render`, `plot_settings`, `plot_close`), `help_topic`,
 //! `comm_rpc` (a JSON-RPC request on the variables or UI comm, or on a data
 //! explorer by `comm_id`), `comm_close` (a data explorer).
+//!
+//! Naming, frozen at protocol 1 because consoles and extensions of different
+//! releases have to keep understanding each other: a closed data explorer is
+//! `comm_closed` from the console but `comm_close` from the IDE (plots use
+//! `plot_close` both ways), and `comm_open` carries `target` although only data
+//! explorers are forwarded. The extension also accepts `comm_close` for a
+//! closed data explorer and a `comm_open` without `target`, so the next
+//! [`PROTOCOL`] bump can settle on one verb per event and drop `target`. Every
+//! relay request gets an answer when it has a reply type (`plot_render_reply`,
+//! `help_topic_reply`, `comm_rpc_reply`), with an `error` when it couldn't be
+//! sent to ark; `plot_settings` and the closes have none and are best effort.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -41,6 +52,11 @@ use serde_json::{json, Value};
 
 /// The version of this channel's messages; see the module doc.
 pub const PROTOCOL: u32 = 1;
+
+/// IDE requests relayed to ark's comms by [`crate::plots::PlotRelay::send_requests`].
+/// They're routed by this explicit list, not by name prefix, so a new message
+/// whose name happens to start with `plot_` or `comm_` doesn't land here by accident.
+const RELAY_REQUESTS: &[&str] = &["plot_render", "plot_settings", "plot_close", "help_topic", "comm_rpc", "comm_close"];
 
 pub struct Ide {
     writer: Mutex<TcpStream>,
@@ -96,10 +112,7 @@ impl Ide {
                             None => Ok(msg[field].clone()),
                         });
                     }
-                } else if msg["type"]
-                    .as_str()
-                    .is_some_and(|t| t.starts_with("plot_") || t.starts_with("help_") || t.starts_with("comm_"))
-                {
+                } else if msg["type"].as_str().is_some_and(|t| RELAY_REQUESTS.contains(&t)) {
                     ide.plot_requests.lock().unwrap().push_back(msg);
                 } else {
                     ide.inbox.lock().unwrap().push_back(msg);
@@ -190,5 +203,26 @@ mod tests {
         assert!(ide.request_value(json!({ "type": "resolve", "item": {} }), t).is_err());
         // A genuine "nothing here" is still an answer.
         assert_eq!(ide.request("signature", "x", 1, t).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn only_listed_requests_are_relayed_to_ark() {
+        let sent = ["plot_render", "plot_settings", "plot_close", "help_topic", "comm_rpc", "comm_close", "execute", "plot_future", "comm_future"];
+        let ide = fake_ide(move |msg| json!({ "type": sent[msg["n"].as_u64().unwrap() as usize] }));
+        for n in 0..sent.len() {
+            ide.send(json!({ "type": "ping", "n": n }));
+        }
+        let (mut relayed, mut events) = (Vec::new(), Vec::new());
+        for _ in 0..500 {
+            relayed.extend(ide.take_plot_requests());
+            events.extend(ide.take_events());
+            if relayed.len() + events.len() == sent.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let types = |msgs: &[Value]| msgs.iter().map(|m| m["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(types(&relayed), RELAY_REQUESTS);
+        assert_eq!(types(&events), ["execute", "plot_future", "comm_future"]);
     }
 }

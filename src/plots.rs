@@ -271,7 +271,11 @@ impl PlotRelay {
         let request = msg.parent_id().and_then(|p| self.pending_help.lock().unwrap().remove(p));
         if let (Some(id), Some(ide)) = (request, &self.ide) {
             let found = data["result"].as_bool().unwrap_or(false);
-            ide.send(json!({ "type": "help_topic_reply", "id": id, "found": found }));
+            let mut reply = json!({ "type": "help_topic_reply", "id": id, "found": found });
+            if !data["error"].is_null() {
+                reply["error"] = data["error"].clone();
+            }
+            ide.send(reply);
             return PlotEvent::Handled;
         }
         if data["method"] != "show_help" {
@@ -345,6 +349,8 @@ impl PlotRelay {
                     }
                 },
                 // New plots are pre-rendered at this size, so they arrive sharp.
+                // A hint with no reply: if the send fails the kernel is gone,
+                // and the IDE sends the size again on its next resize.
                 Some("plot_settings") => {
                     if let Some(ui) = self.ui_comm.lock().unwrap().clone() {
                         let _ = client.send(
@@ -378,8 +384,17 @@ impl PlotRelay {
                         "method": "show_help_topic",
                         "params": { "topic": req["topic"] },
                     });
-                    if let Ok(msg_id) = client.send(Channel::Shell, "comm_msg", json!({ "comm_id": help, "data": data })) {
-                        self.pending_help.lock().unwrap().insert(msg_id, req["id"].clone());
+                    // A failed send is answered at once, so F1 doesn't wait out its timeout.
+                    match client.send(Channel::Shell, "comm_msg", json!({ "comm_id": help, "data": data })) {
+                        Ok(msg_id) => {
+                            self.pending_help.lock().unwrap().insert(msg_id, req["id"].clone());
+                        },
+                        Err(err) => ide.send(json!({
+                            "type": "help_topic_reply",
+                            "id": req["id"],
+                            "found": false,
+                            "error": { "message": err.to_string() },
+                        })),
                     }
                 },
                 // A JSON-RPC request on the variables comm (`inspect`, `delete`,
@@ -395,7 +410,7 @@ impl PlotRelay {
                         ide.send(json!({
                             "type": "comm_rpc_reply",
                             "id": req["id"],
-                            "error": { "message": format!("comm not available: {}", if req["comm"].is_null() { &req["comm_id"] } else { &req["comm"] }) },
+                            "error": { "message": format!("comm not available: {}", req["comm"].as_str().or(req["comm_id"].as_str()).unwrap_or_default()) },
                         }));
                         continue;
                     };
@@ -421,8 +436,8 @@ impl PlotRelay {
                     }
                 },
                 // The IDE dropped the plot from its history: free ark's recording.
-                Some("plot_close") => {
-                    self.comms.lock().unwrap().remove(comm_id);
+                // Only a plot ark still has, as `comm_close` checks for data explorers.
+                Some("plot_close") if self.comms.lock().unwrap().remove(comm_id) => {
                     let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
                 },
                 _ => {},
