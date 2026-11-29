@@ -822,6 +822,13 @@ check("--reset-config --yes writes the template and keeps a .bak",
       and read_text(backup) == "[completion]\nmin_chars = 3\n" and backup in r.stdout,
       (r.returncode, r.stdout, r.stderr))
 
+# A named config file that doesn't exist is reported and not created (#26).
+_cfg = os.path.join(tempfile.mkdtemp(), "sub", "c.toml")
+r = piped("1 + 1", ["--config", _cfg])
+check("a missing --config file is warned about and not created",
+      r.returncode == 0 and "doesn't exist" in r.stderr and not os.path.exists(os.path.dirname(_cfg)),
+      (r.returncode, r.stderr[-300:]))
+
 # startup.r_home reaches the kernel the console starts (it can't start R there).
 r = piped("1 + 1", ["--set", "startup.r_home=/nonexistent/R"])
 check("startup.r_home is used for the kernel", r.returncode == 1 and "/nonexistent/R" in r.stderr, r.stderr[-400:])
@@ -831,7 +838,9 @@ r = piped('cat("before\\n"); q(status = 3); cat("after\\n")')
 check("piped q(status = 3) exits 3, without a crash message",
       r.returncode == 3 and "before" in r.stdout and "after" not in r.stdout and "abnormally" not in r.stderr,
       (r.returncode, r.stdout[-300:], r.stderr[-300:]))
-r = piped(".Last <- function() Sys.sleep(4)\n1 + 1")
+_quiet = isolated_env()
+del _quiet["BETTER_CONFIG"]
+r = piped(".Last <- function() Sys.sleep(4)\n1 + 1", env=_quiet)
 check("a .Last that takes 4 s finishes, exit 0", r.returncode == 0 and r.stderr.strip() == "",
       (r.returncode, r.stderr[-300:]))
 start = time.time()

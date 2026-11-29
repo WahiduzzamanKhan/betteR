@@ -9,7 +9,7 @@ use ark::repos::DefaultRepos;
 
 /// True if this process was started in kernel mode.
 pub fn requested() -> bool {
-    std::env::args().nth(1).as_deref() == Some("--kernel")
+    std::env::args_os().nth(1).is_some_and(|a| a == "--kernel")
 }
 
 /// Never returns on success: ark runs R's event loop until the session ends.
@@ -26,13 +26,18 @@ pub fn run() -> Result<()> {
     // `--config` and `--set`: the extension starts the kernel itself, and
     // passes `startup.r_home` when it's set in VS Code.
     let mut settings = crate::config::Args::default();
-    let mut args = std::env::args().skip(2);
+    let mut args = std::env::args_os().skip(2);
     while let Some(arg) = args.next() {
-        let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
-        if settings.take(&arg, &mut value)? {
+        let arg_name = arg.to_string_lossy().into_owned();
+        let mut os_value = || args.next().with_context(|| format!("{arg_name} needs a value"));
+        if settings.take(arg.to_str().unwrap_or_default(), &mut os_value)? {
             continue;
         }
-        match arg.as_str() {
+        let mut value = || -> Result<String> {
+            let v = os_value()?;
+            v.into_string().map_err(|v| anyhow::anyhow!("{arg_name} needs text, not {v:?}"))
+        };
+        match arg.to_str().unwrap_or_default() {
             // ark's own spelling is accepted too, so callers can treat both alike.
             "--connection-file" | "--connection_file" | "-f" => connection_file = Some(value()?),
             "--log" => log_file = Some(value()?),
@@ -48,7 +53,7 @@ pub fn run() -> Result<()> {
                     other => bail!("unknown session mode `{other}`"),
                 }
             },
-            other => bail!("unknown kernel argument `{other}`"),
+            _ => bail!("unknown kernel argument `{arg_name}`"),
         }
     }
     let connection_file = connection_file.context("--kernel needs --connection-file")?;
@@ -61,6 +66,10 @@ pub fn run() -> Result<()> {
     if let Some(home) = config.r_home() {
         // SAFETY: no other thread exists yet.
         unsafe { std::env::set_var("R_HOME", home) };
+    } else if std::env::var_os("R_HOME").is_some_and(|h| h.is_empty()) {
+        // Unset, as far as the settings go; ark would take "" as a path.
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("R_HOME") };
     }
 
     #[cfg(target_os = "linux")]

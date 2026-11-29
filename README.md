@@ -248,7 +248,7 @@ Settings are read when the console starts, so restart it after a change. A setti
 better [OPTIONS]
 
   -f, --connection-file <PATH>  Attach to a running R session instead of starting one
-      --log <PATH>              Keep the R session's log at this path
+      --log <PATH>              Keep the log of the session this console starts (not with -f)
       --no-lsp                  Turn off completion
       --set <KEY=VALUE>         Change a setting for this run, e.g. --set completion.accept=enter (repeatable)
       --config <PATH>           Read settings from this file instead
