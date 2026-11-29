@@ -11,6 +11,9 @@ on:
       - .github/workflows/install-windows.yml
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -27,7 +30,7 @@ jobs:
         # installed and R was installed with its installer (registry only).
         fresh: [false, true]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # The runners already have the build tools, so the winget path can't run
       # here. Check that its command line can't restart the machine unasked.
@@ -39,7 +42,7 @@ jobs:
 
       # Without R the script still builds and installs better, and only skips
       # running R, so a missing ARM64 R build doesn't stop the job.
-      - uses: r-lib/actions/setup-r@v2
+      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
         continue-on-error: true
         with:
           r-version: release
