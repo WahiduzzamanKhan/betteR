@@ -1574,10 +1574,8 @@ fn percent_decode(text: &str) -> String {
 mod tests {
     use serde_json::{json, Value};
 
-    use std::path::Path;
-
     use super::{
-        open_history, chunk_location, debug_lines_start, is_browser_prompt, short_debug_location, shown_debug_lines, split_top_level,
+        open_history, chunk_location, debug_lines_start, is_browser_prompt, shown_debug_lines, split_top_level,
     };
 
     #[test]
@@ -1663,6 +1661,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shortens_file_uris_in_debug_lines() {
+        use std::path::Path;
+
+        use super::short_debug_location;
+
         let (cwd, home) = (Some(Path::new("/home/me/proj")), Some(Path::new("/home/me")));
         let short = |m| short_debug_location(m, cwd, home);
         assert_eq!(short("debug at file:///home/me/proj/R/a.R#4: y * 2\n"), "debug at R/a.R#4: y * 2\n");

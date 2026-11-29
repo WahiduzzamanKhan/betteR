@@ -76,10 +76,10 @@ pub fn run() -> Result<()> {
 
     let (connection, registration) = amalthea::kernel::read_connection(&connection_file);
     // Before R starts, so `.Rprofile` output is caught for consoles that attach later.
-    if record_startup {
-        if let Ok(info) = crate::jupyter::ConnectionInfo::read(std::path::Path::new(&connection_file)) {
-            crate::startup::record(&info, std::path::Path::new(&connection_file));
-        }
+    if record_startup
+        && let Ok(info) = crate::jupyter::ConnectionInfo::read(std::path::Path::new(&connection_file))
+    {
+        crate::startup::record(&info, std::path::Path::new(&connection_file));
     }
     // Before R's libraries are loaded, as in ark's `main`.
     #[cfg(windows)]
