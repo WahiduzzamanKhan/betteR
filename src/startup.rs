@@ -35,7 +35,10 @@ pub fn record(info: &ConnectionInfo, connection_file: &Path) {
     };
     let path = path_for(connection_file);
     std::thread::spawn(move || {
-        // Owner-only, like the connection file: it holds session output.
+        // Owner-only, like the connection file: it holds session output. A
+        // recording left by an earlier kernel on the same connection file is
+        // replaced; `create_private` won't open an existing file or a symlink.
+        let _ = std::fs::remove_file(&path);
         let Ok(mut file) = crate::kernel::create_private(&path) else {
             return;
         };
