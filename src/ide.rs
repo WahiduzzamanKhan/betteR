@@ -22,7 +22,8 @@
 //! (`variables_event`, `comm_rpc_reply`), data explorers (`comm_open`,
 //! `comm_event`, `comm_closed`) and `prompt_state` after each execution.
 //! IDE -> console: `incompatible` (see above), `execute` (code + optional file location), `complete_reply`,
-//! `signature_reply`, `resolve_reply`,
+//! `signature_reply`, `resolve_reply` (each with an `error` string instead of its result when the
+//! IDE could not answer: the console doesn't cache such a reply),
 //! plot requests (`plot_render`, `plot_settings`, `plot_close`), `help_topic`,
 //! `comm_rpc` (a JSON-RPC request on the variables or UI comm, or on a data
 //! explorer by `comm_id`), `comm_close` (a data explorer).
@@ -43,7 +44,7 @@ pub const PROTOCOL: u32 = 1;
 
 pub struct Ide {
     writer: Mutex<TcpStream>,
-    pending: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
+    pending: Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>,
     inbox: Mutex<VecDeque<Value>>,
     /// Plot requests are served by the background IOPub thread without
     /// interrupting line editing, so they're kept apart from `inbox`.
@@ -89,7 +90,11 @@ impl Ide {
                 };
                 if let Some(field) = reply {
                     if let Some(tx) = msg["id"].as_u64().and_then(|id| ide.pending.lock().unwrap().remove(&id)) {
-                        let _ = tx.send(msg[field].clone());
+                        // A reply carrying `error` is a failure, not an answer.
+                        let _ = tx.send(match msg["error"].as_str() {
+                            Some(error) => Err(error.to_string()),
+                            None => Ok(msg[field].clone()),
+                        });
                     }
                 } else if msg["type"]
                     .as_str()
@@ -143,6 +148,47 @@ impl Ide {
         self.send(message);
         let reply = rx.recv_timeout(timeout);
         self.pending.lock().unwrap().remove(&id);
-        Ok(reply?)
+        match reply? {
+            Ok(value) => Ok(value),
+            Err(error) => bail!("the IDE could not answer: {error}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A fake IDE that answers each request with the reply `answer` builds.
+    fn fake_ide(answer: impl Fn(&Value) -> Value + Send + 'static) -> Arc<Ide> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if msg["type"] == "hello" {
+                    continue;
+                }
+                writer.write_all((answer(&msg).to_string() + "\n").as_bytes()).unwrap();
+            }
+        });
+        Ide::connect(port, "token", Arc::new(AtomicBool::new(false))).unwrap()
+    }
+
+    #[test]
+    fn a_reply_with_an_error_is_an_error_not_an_answer() {
+        let ide = fake_ide(|msg| match msg["type"].as_str() {
+            Some("complete") => json!({ "type": "complete_reply", "id": msg["id"], "items": [], "error": "boom" }),
+            Some("signature") => json!({ "type": "signature_reply", "id": msg["id"], "help": null }),
+            _ => json!({ "type": "resolve_reply", "id": msg["id"], "item": { "label": "f" }, "error": "boom" }),
+        });
+        let t = Duration::from_secs(5);
+        assert!(ide.request("complete", "x", 1, t).unwrap_err().to_string().contains("boom"));
+        assert!(ide.request_value(json!({ "type": "resolve", "item": {} }), t).is_err());
+        // A genuine "nothing here" is still an answer.
+        assert_eq!(ide.request("signature", "x", 1, t).unwrap(), Value::Null);
     }
 }
