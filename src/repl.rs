@@ -191,8 +191,10 @@ pub struct Repl {
     /// Raised to make `read_line` yield to the main loop (IDE request,
     /// debugger command, or output from another client).
     wake: Arc<AtomicBool>,
-    /// IOPub messages collected by the idle pump while the editor waits.
-    idle_inbox: Arc<Mutex<VecDeque<Message>>>,
+    /// IOPub messages collected by the idle pump while the editor waits, each
+    /// with whether the pump already gave it to the plot relay (hosted), so
+    /// it isn't relayed to the IDE twice.
+    idle_inbox: Arc<Mutex<VecDeque<(Message, bool)>>>,
     queue: VecDeque<Queued>,
     /// We yielded mid-edit, so the prompt line is still drawn.
     prompt_on_screen: bool,
@@ -346,13 +348,19 @@ fn is_startup_output(msg: &Message) -> bool {
     msg.msg_type() == "stream" && msg.parent_header["msg_type"] != "execute_request"
 }
 
+/// True for a comm message on `comm`, which is `None` until it's open.
+fn is_comm(comm: Option<&str>, msg: &Message) -> bool {
+    comm.is_some() && msg.content["comm_id"].as_str() == comm
+}
+
 /// True for IOPub traffic that should interrupt line editing: debugger
-/// commands from the IDE, and output produced on behalf of another client.
-fn needs_main_loop(msg: &Message, dap_comm: Option<&str>) -> bool {
+/// commands from the IDE, and output produced on behalf of another client,
+/// including plots, help and interactive output (see [`PlotRelay::wants_main_loop`]).
+fn needs_main_loop(msg: &Message, dap_comm: Option<&str>, plots: &PlotRelay) -> bool {
     match msg.msg_type() {
-        "comm_msg" => dap_comm.is_some() && msg.content["comm_id"].as_str() == dap_comm,
+        "comm_msg" if is_comm(dap_comm, msg) => true,
         "stream" | "execute_result" | "display_data" | "error" => true,
-        _ => false,
+        _ => plots.wants_main_loop(msg),
     }
 }
 
@@ -780,7 +788,10 @@ impl Repl {
                 // interrupting whatever is being typed at the prompt.
                 plots.send_requests(&client);
                 while let Ok(Some((_, msg))) = client.poll(&[Channel::Iopub], Duration::ZERO) {
-                    if plots.hosted() && !matches!(plots.handle(&msg), PlotEvent::None) {
+                    // What's left after relaying (`prompt_state`, output) is
+                    // the REPL's to handle.
+                    let relayed = plots.hosted();
+                    if relayed && !matches!(plots.handle(&msg), PlotEvent::None) {
                         continue;
                     }
                     // Right away, not when the main loop next runs: completion
@@ -788,10 +799,10 @@ impl Repl {
                     if finishes_request(&msg) {
                         generation.advance();
                     }
-                    if needs_main_loop(&msg, dap_comm.as_deref()) {
+                    if needs_main_loop(&msg, dap_comm.as_deref(), &plots) {
                         wake.store(true, Ordering::SeqCst);
                     }
-                    inbox.lock().unwrap().push_back(msg);
+                    inbox.lock().unwrap().push_back((msg, relayed));
                 }
             }
         });
@@ -863,7 +874,11 @@ impl Repl {
             // or carried over to the new editor).
             self.new_prompt_after_output()?;
             let editor = self.editor.as_mut().expect("interactive editor");
-            match editor.read_line(&prompt)? {
+            let signal = editor.read_line(&prompt)?;
+            // Only a yield leaves the prompt drawn; after Enter, Ctrl-C or
+            // Ctrl-D, output goes below it and mustn't erase it.
+            self.prompt_on_screen = matches!(signal, Signal::ExternalBreak(_));
+            match signal {
                 Signal::Success(code) => {
                     // An empty line is meaningful in the debugger (it steps).
                     if code.trim().is_empty() && !prompt.is_browser() {
@@ -876,7 +891,7 @@ impl Repl {
                         break;
                     }
                 },
-                Signal::ExternalBreak(_) => self.prompt_on_screen = true,
+                Signal::ExternalBreak(_) => {},
                 Signal::CtrlD => break,
                 _ => continue,
             }
@@ -902,10 +917,10 @@ impl Repl {
 
     /// Handles IOPub traffic gathered while idle, then IDE requests.
     fn pump(&mut self) -> Result<()> {
-        let gathered: Vec<Message> = self.idle_inbox.lock().unwrap().drain(..).collect();
-        for msg in &gathered {
-            self.handle_iopub(msg);
-        }
+        // What raised it is handled below; anything that arrives after this
+        // raises it again. Left set (e.g. by output during an execute), it
+        // would make the next `read_line` yield at once for nothing.
+        self.wake.store(false, Ordering::SeqCst);
         self.drain_iopub()?;
         // Another client's code: its prompt has arrived along with its output.
         self.release_debug(self.prompt.is_browser());
@@ -1106,6 +1121,8 @@ impl Repl {
         if let Some(location) = location {
             request["positron"] = json!({ "code_location": location });
         }
+        // Whatever the idle pump gathered while this was typed happened first.
+        self.handle_idle_inbox();
         let msg_id = client.send(Channel::Shell, "execute_request", request)?;
         self.interrupted.store(false, Ordering::SeqCst);
         let (mut idle, mut reply) = (false, None::<Value>);
@@ -1152,10 +1169,16 @@ impl Repl {
     }
 
     fn handle_iopub(&mut self, msg: &Message) {
+        self.handle_iopub_from(msg, false);
+    }
+
+    /// `relayed`: the idle pump already gave `msg` to the plot relay.
+    fn handle_iopub_from(&mut self, msg: &Message, relayed: bool) {
         if finishes_request(msg) {
             self.generation.advance();
         }
-        match self.plots.handle(msg) {
+        let event = if relayed { PlotEvent::None } else { self.plots.handle(msg) };
+        match event {
             PlotEvent::None => {},
             PlotEvent::Handled => return,
             PlotEvent::Image(png) => return self.show_image(&png),
@@ -1202,7 +1225,7 @@ impl Repl {
                     self.finish_line();
                 }
             },
-            "comm_msg" if self.dap_comm.is_some() && self.dap_comm.as_deref() == c["comm_id"].as_str() => {
+            "comm_msg" if is_comm(self.dap_comm.as_deref(), msg) => {
                 let data = &c["data"];
                 match data["method"].as_str() {
                     Some(state @ ("start_debug" | "stop_debug")) => {
@@ -1225,7 +1248,7 @@ impl Repl {
                     _ => {},
                 }
             },
-            "comm_msg" if self.ui_comm.as_deref() == c["comm_id"].as_str() => {
+            "comm_msg" if is_comm(self.ui_comm.as_deref(), msg) => {
                 let data = &c["data"];
                 match data["method"].as_str() {
                     Some("prompt_state") => {
@@ -1302,13 +1325,26 @@ impl Repl {
         Ok(())
     }
 
+    /// Handles IOPub traffic in the order it arrived: what the idle pump
+    /// gathered, then what's still on the socket. The pump only gathers while
+    /// it holds the client, so holding it here keeps it from slipping
+    /// messages in between.
     fn drain_iopub(&mut self) -> Result<()> {
         let client = self.client.clone();
         let client = client.lock().unwrap();
+        self.handle_idle_inbox();
         while let Some((_, msg)) = client.poll(&[Channel::Iopub], Duration::ZERO)? {
             self.handle_iopub(&msg);
         }
         Ok(())
+    }
+
+    /// Handles what the idle pump gathered. Call with the client locked.
+    fn handle_idle_inbox(&mut self) {
+        let gathered: Vec<(Message, bool)> = self.idle_inbox.lock().unwrap().drain(..).collect();
+        for (msg, relayed) in &gathered {
+            self.handle_iopub_from(msg, *relayed);
+        }
     }
 
     fn sync_width(&mut self) {
@@ -1825,7 +1861,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{
-        open_history, chunk_location, debug_lines_start, is_browser_prompt, shown_debug_lines, split_top_level,
+        open_history, chunk_location, debug_lines_start, is_browser_prompt, is_comm, shown_debug_lines, split_top_level, Message,
     };
 
     #[test]
@@ -1923,6 +1959,18 @@ mod tests {
         // Code typed at the console has no file; other lines are left alone.
         assert_eq!(short("debug at #1: a\n"), "debug at #1: a\n");
         assert_eq!(short("Called from: g()\n"), "Called from: g()\n");
+    }
+
+    #[test]
+    fn comm_matching_needs_an_open_comm() {
+        let msg = |content: Value| Message { header: json!({ "msg_type": "comm_msg" }), parent_header: json!({}), content };
+        let with_id = msg(json!({ "comm_id": "c" }));
+        let without_id = msg(json!({}));
+        assert!(is_comm(Some("c"), &with_id));
+        assert!(!is_comm(Some("d"), &with_id));
+        assert!(!is_comm(None, &with_id));
+        assert!(!is_comm(None, &without_id));
+        assert!(!is_comm(Some("c"), &without_id));
     }
 
     #[test]
