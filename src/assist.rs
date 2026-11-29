@@ -778,6 +778,31 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+
+    #[test]
+    fn only_a_key_ending_in_enter_runs_the_line() {
+        use ReedlineEvent::*;
+        assert!(runs_line(&Multiple(vec![Esc, Enter])));
+        assert!(runs_line(&UntilFound(vec![MenuNext, Multiple(vec![Esc, Enter])])));
+        assert!(!runs_line(&Enter));
+        assert!(!runs_line(&None));
+        assert!(!runs_line(&UntilFound(vec![MenuNext, Esc])));
+    }
+
+    #[test]
+    fn a_parameter_is_found_by_offsets_or_by_text() {
+        let label = "f(x, é = 1)";
+        assert_eq!(parameter_range(label, &json!([2, 3])), Some((2, 3)));
+        assert_eq!(parameter_range(label, &json!("x")), Some((2, 3)));
+        assert_eq!(parameter_range(label, &json!("zzz")), None);
+        // Backwards, past the end, or inside a multibyte character.
+        assert_eq!(parameter_range(label, &json!([5, 2])), None);
+        assert_eq!(parameter_range(label, &json!([0, 99])), None);
+        assert_eq!(parameter_range(label, &json!([5, 6])), None);
+        assert_eq!(parameter_range(label, &json!([1])), None);
+        assert_eq!(parameter_range(label, &json!(null)), None);
+    }
+
     #[test]
     fn help_is_dropped_once_code_has_run() {
         let item = json!({ "label": "f" });

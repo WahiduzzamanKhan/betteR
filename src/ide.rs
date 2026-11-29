@@ -180,12 +180,12 @@ impl Ide {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::TcpListener;
 
     /// A fake IDE that answers each request with the reply `answer` builds.
-    fn fake_ide(answer: impl Fn(&Value) -> Value + Send + 'static) -> Arc<Ide> {
+    pub(crate) fn fake_ide(answer: impl Fn(&Value) -> Value + Send + 'static) -> Arc<Ide> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
