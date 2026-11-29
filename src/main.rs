@@ -174,7 +174,7 @@ fn run() -> Result<i32> {
     if args.shutdown {
         let path = args.connection_file.as_ref().context("--shutdown needs --connection-file")?;
         let client = KernelClient::connect(&ConnectionInfo::read(path)?)?;
-        request_shutdown(&client, Duration::from_secs(5))?;
+        request_shutdown(&client, kernel::QUIT_GRACE)?;
         return Ok(0);
     }
 
@@ -229,11 +229,10 @@ fn run() -> Result<i32> {
     let mut repl = Repl::start(client, origin, settings, interrupted, ide)?;
 
     if std::io::stdin().is_terminal() {
-        repl.run()?;
-        Ok(0)
+        repl.run()
     } else {
         let mut code = String::new();
         std::io::stdin().read_to_string(&mut code)?;
-        Ok(if repl.run_script(&code)? { 0 } else { 1 })
+        repl.run_script(&code)
     }
 }

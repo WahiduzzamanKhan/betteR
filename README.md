@@ -261,7 +261,7 @@ better [OPTIONS]
 
 `--kernel`, `--lsp-stdio`, `--ide <PORT>` and `--shutdown` are used internally by the VS Code extension. `--shutdown -f <connection file>` ends that kernel's session the way `q()` would: R runs `.Last` and removes its temporary directory. `--ide` connects to it on `127.0.0.1:<PORT>` and needs the extension's token in the `BETTER_IDE_TOKEN` environment variable.
 
-**Running scripts:** if input is piped in, `better` runs it and exits. It stops at the first error and exits with code 1:
+**Running scripts:** if input is piped in, `better` runs it and exits. It stops at the first error and exits with code 1. `q(status = N)` exits with code N, and a script interrupted with Ctrl-C exits with 130:
 
 ```sh
 echo 'summary(mtcars)' | better
@@ -291,6 +291,7 @@ better < analysis.R
 ## Troubleshooting
 
 - **"R session ended abnormally"** or **"kernel exited during startup"**: R crashed, or couldn't start. The message gives the reason from the session log when the log has one (for example `Unsupported R version 4.1.2. Ark requires R >= 4.2.0`), and the path of the log, which is kept for diagnosis.
+- **"R didn't quit within 5 s; stopped it"**: on exit, R gets 5 seconds to run `.Last` and finalizers. Something there took longer, so `better` ended R without letting it finish, and exits with code 1.
 - **Plots show as a note instead of an image**: your terminal doesn't support inline images. Use one that does, or set `startup.inline_plots`.
 - **"Can't find R"**: make sure `R` runs from the same shell. betteR uses `$R_HOME` if set, otherwise the `R` on your `PATH`. Set `R_HOME`, or the setting `startup.r_home`, to choose a specific R installation. On Windows, R isn't on `PATH` or in `R_HOME` after installing it; see [Windows](#windows).
 
