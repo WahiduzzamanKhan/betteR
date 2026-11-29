@@ -79,6 +79,9 @@ pub fn run() -> Result<()> {
     ark::panic::mark_r_thread();
     ark::signals::initialize_signal_block();
 
+    #[cfg(windows)]
+    ignore_ctrl_break();
+
     ark::logger::init(log_file.as_deref(), None);
     ark::traps::register_trap_handlers();
     ark::panic::install();
@@ -101,6 +104,23 @@ pub fn run() -> Result<()> {
     let r_args = vec!["--no-save".into(), "--no-restore-data".into(), "--interactive".into()];
     ark::start::start_kernel(connection, registration, r_args, None, session_mode, true, DefaultRepos::Auto);
     Ok(())
+}
+
+/// Ctrl-Break reaches every process attached to a Windows console, and
+/// `CREATE_NEW_PROCESS_GROUP` (see `kernel.rs`) only shields from Ctrl-C. A
+/// handler that claims the event keeps it from ending the kernel. Handlers run
+/// last-registered first, so one R installs later takes precedence.
+#[cfg(windows)]
+fn ignore_ctrl_break() {
+    const CTRL_BREAK_EVENT: u32 = 1;
+    unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
+        i32::from(ctrl_type == CTRL_BREAK_EVENT)
+    }
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    // SAFETY: registers a handler that only compares its argument.
+    unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
 }
 
 /// R's package libraries (e.g. `utils.so`) link to `libR.so` by name, and on

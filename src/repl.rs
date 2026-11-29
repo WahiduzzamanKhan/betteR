@@ -118,9 +118,42 @@ impl Validator for KernelValidator {
         );
         match reply {
             Ok(m) if m.content["status"] == "incomplete" => ValidationResult::Incomplete,
-            _ => ValidationResult::Complete,
+            Ok(_) => ValidationResult::Complete,
+            // A slow or failing kernel must not make Enter submit `f <- function() {`:
+            // judge the input with the parser instead.
+            Err(_) if locally_incomplete(line) => ValidationResult::Incomplete,
+            Err(_) => ValidationResult::Complete,
         }
     }
+}
+
+/// Whether `code` looks unfinished to the parser: a node it had to supply
+/// (`MISSING`), or an `ERROR` that runs to the end of the input. A syntax error
+/// in the middle is not incomplete: R should report it.
+fn locally_incomplete(code: &str) -> bool {
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&tree_sitter_r::LANGUAGE.into()).is_err() {
+        return false;
+    }
+    let Some(tree) = parser.parse(code, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if !root.has_error() {
+        return false;
+    }
+    let end = code.trim_end().len();
+    let mut cursor = root.walk();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_missing() || (node.is_error() && node.end_byte() >= end) {
+            return true;
+        }
+        if node.has_error() {
+            stack.extend(node.children(&mut cursor));
+        }
+    }
+    false
 }
 
 pub enum Origin {
@@ -1592,27 +1625,72 @@ fn history_path() -> Option<PathBuf> {
     Some(dir.join("history.txt"))
 }
 
+/// Puts the terminal back out of raw mode when dropped, so an early return
+/// from `read_password` can't leave it raw.
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enable() -> Result<Self> {
+        crossterm::terminal::enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// What a key does while a password is typed.
+#[derive(Debug, PartialEq)]
+enum PasswordKey {
+    Submit,
+    Cancel,
+    Clear,
+    Push(char),
+    Pop,
+    Ignore,
+}
+
+fn password_key(code: KeyCode, modifiers: KeyModifiers) -> PasswordKey {
+    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+    match code {
+        KeyCode::Enter => PasswordKey::Submit,
+        KeyCode::Char('c') if ctrl => PasswordKey::Cancel,
+        // As in the readline path, Ctrl-D ends the input.
+        KeyCode::Char('d') if ctrl => PasswordKey::Submit,
+        KeyCode::Char('u') if ctrl => PasswordKey::Clear,
+        // Other chords are not text.
+        KeyCode::Char(_) if ctrl || modifiers.contains(KeyModifiers::ALT) => PasswordKey::Ignore,
+        KeyCode::Char(ch) => PasswordKey::Push(ch),
+        KeyCode::Backspace => PasswordKey::Pop,
+        _ => PasswordKey::Ignore,
+    }
+}
+
 /// Reads a line without echo. Returns None on Ctrl-C.
 fn read_password(prompt: &str) -> Result<Option<String>> {
     use crossterm::event::{read, Event, KeyEvent, KeyEventKind};
     print!("{prompt}");
     std::io::stdout().flush()?;
-    crossterm::terminal::enable_raw_mode()?;
+    let raw = RawModeGuard::enable()?;
     let mut value = String::new();
     let result = loop {
         if let Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }) = read()? {
-            match code {
-                KeyCode::Enter => break Some(value),
-                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => break None,
-                KeyCode::Char(ch) => value.push(ch),
-                KeyCode::Backspace => {
+            match password_key(code, modifiers) {
+                PasswordKey::Submit => break Some(value),
+                PasswordKey::Cancel => break None,
+                PasswordKey::Clear => value.clear(),
+                PasswordKey::Push(ch) => value.push(ch),
+                PasswordKey::Pop => {
                     value.pop();
                 },
-                _ => {},
+                PasswordKey::Ignore => {},
             }
         }
     };
-    crossterm::terminal::disable_raw_mode()?;
+    drop(raw);
     println!();
     Ok(result)
 }
@@ -1707,7 +1785,31 @@ fn percent_decode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::rows_above_cursor;
+    use super::{locally_incomplete, password_key, rows_above_cursor, PasswordKey};
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn local_check_finds_unfinished_input() {
+        assert!(locally_incomplete("f <- function() {"));
+        assert!(locally_incomplete("x <- c(1,"));
+        assert!(locally_incomplete("if (x) {\n  1\n"));
+        assert!(!locally_incomplete("x <- 1"));
+        assert!(!locally_incomplete("f <- function() {}"));
+        assert!(!locally_incomplete("x <- )\ny <- 2"));
+    }
+
+    #[test]
+    fn password_keys() {
+        let (none, ctrl, alt) = (KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::ALT);
+        assert_eq!(password_key(KeyCode::Char('a'), none), PasswordKey::Push('a'));
+        assert_eq!(password_key(KeyCode::Char('A'), KeyModifiers::SHIFT), PasswordKey::Push('A'));
+        assert_eq!(password_key(KeyCode::Char('c'), ctrl), PasswordKey::Cancel);
+        assert_eq!(password_key(KeyCode::Char('d'), ctrl), PasswordKey::Submit);
+        assert_eq!(password_key(KeyCode::Char('u'), ctrl), PasswordKey::Clear);
+        assert_eq!(password_key(KeyCode::Char('w'), ctrl), PasswordKey::Ignore);
+        assert_eq!(password_key(KeyCode::Char('x'), alt), PasswordKey::Ignore);
+        assert_eq!(password_key(KeyCode::Backspace, none), PasswordKey::Pop);
+    }
 
     #[test]
     fn rows_above_cursor_counts_lines_and_wraps() {
