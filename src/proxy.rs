@@ -12,8 +12,8 @@ use crate::jupyter::{ConnectionInfo, KernelClient};
 
 pub fn run(info: &ConnectionInfo) -> Result<()> {
     let client = KernelClient::connect(info)?;
-    client.wait_ready(Duration::from_secs(120), || None, |_| {})?;
-    let (_, port) = client.start_server_comm("lsp", Duration::from_secs(30), |_| {})?;
+    client.wait_ready(Some(Duration::from_secs(120)), || None, |_| {})?;
+    let (_, port) = client.start_server_comm("lsp", Duration::from_secs(30), || None, |_| {})?;
     let tcp = TcpStream::connect(("127.0.0.1", port)).context("connecting to ark LSP")?;
 
     let mut to_server = tcp.try_clone()?;

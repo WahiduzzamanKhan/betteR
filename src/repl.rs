@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use nu_ansi_term::{Color, Style};
 use reedline::{
     default_emacs_keybindings, DefaultHinter, EditCommand, Emacs, FileBackedHistory, Highlighter, IdeMenu,
@@ -179,7 +179,29 @@ const DEBUG_PREFIXES: [&str; 4] = ["Called from: ", "debugging in: ", "debug at 
 /// A script's exit code after Ctrl-C interrupted it: 128 + `SIGINT` on Unix, as
 /// a shell reports a command that Ctrl-C ended; `STATUS_CONTROL_C_EXIT`
 /// (`0xC000013A`) on Windows, as `cmd` and PowerShell report one.
-const INTERRUPTED_EXIT_CODE: i32 = if cfg!(windows) { 0xC000_013A_u32 as i32 } else { 130 };
+pub const INTERRUPTED_EXIT_CODE: i32 = if cfg!(windows) { 0xC000_013A_u32 as i32 } else { 130 };
+
+/// Ctrl-C while the console was starting: it gives up, and exits with
+/// [`INTERRUPTED_EXIT_CODE`].
+#[derive(Debug)]
+pub struct StartupInterrupted;
+
+impl std::fmt::Display for StartupInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted during startup")
+    }
+}
+
+impl std::error::Error for StartupInterrupted {}
+
+/// After this long, startup says what it's waiting for.
+const SLOW_STARTUP: Duration = Duration::from_secs(3);
+
+/// Startup's waits for R, which say once, after [`SLOW_STARTUP`], what they wait for.
+struct Waiting {
+    since: Instant,
+    noted: bool,
+}
 
 /// Held output that no browser prompt claimed within this time is the user's own.
 const DEBUG_HOLD: Duration = Duration::from_secs(1);
@@ -270,6 +292,14 @@ fn finishes_request(msg: &Message) -> bool {
     msg.msg_type() == "status" && msg.content["execution_state"] == "idle"
 }
 
+/// True for what R printed while the session started (`.Rprofile`): stream
+/// output that no code run on request caused. Ark names the shell request in
+/// progress as its parent, if any: here a `kernel_info_request` or a
+/// `comm_open`, which run no R code of their own.
+fn is_startup_output(msg: &Message) -> bool {
+    msg.msg_type() == "stream" && msg.parent_header["msg_type"] != "execute_request"
+}
+
 /// True for IOPub traffic that should interrupt line editing: debugger
 /// commands from the IDE, and output produced on behalf of another client.
 fn needs_main_loop(msg: &Message, dap_comm: Option<&str>) -> bool {
@@ -318,46 +348,18 @@ impl Repl {
             held_debug: None,
             settings,
         };
-        let info = repl.wait_ready(Duration::from_secs(60))?;
-        repl.open_ui_comm()?;
-        repl.run_silently(SHOW_DEBUG_LINES)?;
         let interactive = std::io::stdin().is_terminal();
-
-        if let Some((port, token)) = ide {
-            let ide = Ide::connect(port, &token, repl.wake.clone())?;
-            repl.ide = Some(ide.clone());
-            repl.plots = Arc::new(PlotRelay::new(Some(ide.clone())));
-            repl.open_debugger(&ide)?;
-        }
-        if let Some(ui) = &repl.ui_comm {
-            repl.plots.set_ui_comm(ui);
-        }
-        // Opening the help comm starts R's help server and ark's help proxy;
-        // help pages then arrive as `show_help` events.
-        let help = repl.client.lock().unwrap().open_comm(HELP_COMM_TARGET, json!({}))?;
-        repl.plots.set_help_comm(&help);
-        // The IDE's environment explorer: ark sends the variables of the
-        // global env (or the debug frame) and serves `inspect`, `delete`, ...
-        if repl.ide.is_some() {
-            let variables = repl.client.lock().unwrap().open_comm(VARIABLES_COMM_TARGET, json!({}))?;
-            repl.plots.set_variables_comm(&variables);
-        }
-
-        let backend = if !repl.settings.lsp() {
-            CompletionBackend::None
-        } else if let Some(ide) = &repl.ide {
-            // Hosted: the IDE owns the kernel's one LSP connection.
-            CompletionBackend::Ide(ide.clone())
-        } else if interactive {
-            match repl.open_lsp() {
-                Ok(lsp) => CompletionBackend::Lsp(Arc::new(Mutex::new(lsp))),
-                Err(err) => {
-                    eprintln!("{}", Color::Yellow.paint(format!("completion unavailable: {err:#}")));
-                    CompletionBackend::None
-                },
-            }
-        } else {
-            CompletionBackend::None
+        let (info, backend) = match repl.connect_session(ide, interactive) {
+            Ok(started) => started,
+            Err(err) => {
+                // Ctrl-C: a session we started ends as `q()` would, rather
+                // than being killed; an attached one is left running.
+                if err.is::<StartupInterrupted>() {
+                    repl.finish_line();
+                    repl.shutdown();
+                }
+                return Err(err);
+            },
         };
 
         if interactive {
@@ -392,6 +394,61 @@ impl Repl {
             repl.input_editor = Some(Reedline::create());
         }
         Ok(repl)
+    }
+
+    /// Waits for the session to be ready, then opens the comms the console
+    /// uses. Returns the kernel's `kernel_info` and how to complete. Ctrl-C
+    /// fails it with [`StartupInterrupted`].
+    fn connect_session(&mut self, ide: Option<(u16, String)>, interactive: bool) -> Result<(Value, CompletionBackend)> {
+        let mut waiting = Waiting { since: Instant::now(), noted: false };
+        let info = self.wait_ready(&mut waiting)?;
+        self.open_ui_comm(&mut waiting)?;
+        self.run_silently(SHOW_DEBUG_LINES)?;
+
+        if let Some((port, token)) = ide {
+            let ide = Ide::connect(port, &token, self.wake.clone())?;
+            self.ide = Some(ide.clone());
+            self.plots = Arc::new(PlotRelay::new(Some(ide.clone())));
+            // Like completion below: the console works without it.
+            if let Err(err) = self.open_debugger(&ide) {
+                if err.is::<StartupInterrupted>() {
+                    return Err(err);
+                }
+                eprintln!("{}", Color::Yellow.paint(format!("debugger unavailable: {err:#}")));
+            }
+        }
+        if let Some(ui) = &self.ui_comm {
+            self.plots.set_ui_comm(ui);
+        }
+        // Opening the help comm starts R's help server and ark's help proxy;
+        // help pages then arrive as `show_help` events.
+        let help = self.client.lock().unwrap().open_comm(HELP_COMM_TARGET, json!({}))?;
+        self.plots.set_help_comm(&help);
+        // The IDE's environment explorer: ark sends the variables of the
+        // global env (or the debug frame) and serves `inspect`, `delete`, ...
+        if self.ide.is_some() {
+            let variables = self.client.lock().unwrap().open_comm(VARIABLES_COMM_TARGET, json!({}))?;
+            self.plots.set_variables_comm(&variables);
+        }
+
+        let backend = if !self.settings.lsp() {
+            CompletionBackend::None
+        } else if let Some(ide) = &self.ide {
+            // Hosted: the IDE owns the kernel's one LSP connection.
+            CompletionBackend::Ide(ide.clone())
+        } else if interactive {
+            match self.open_lsp() {
+                Ok(lsp) => CompletionBackend::Lsp(Arc::new(Mutex::new(lsp))),
+                Err(err) if err.is::<StartupInterrupted>() => return Err(err),
+                Err(err) => {
+                    eprintln!("{}", Color::Yellow.paint(format!("completion unavailable: {err:#}")));
+                    CompletionBackend::None
+                },
+            }
+        } else {
+            CompletionBackend::None
+        };
+        Ok((info, backend))
     }
 
     /// Shows what R printed while the session started (e.g. `.Rprofile`, renv),
@@ -523,14 +580,24 @@ impl Repl {
         Ok(editor)
     }
 
-    fn wait_ready(&mut self, timeout: Duration) -> Result<Value> {
+    /// Waits for the kernel to answer `kernel_info`. One we started answers
+    /// once R has initialized, before the profiles run, so it gets a minute.
+    /// One we attach to may be busy with other code for any length of time,
+    /// so the console waits as long as its heartbeat answers.
+    fn wait_ready(&mut self, waiting: &mut Waiting) -> Result<Value> {
+        let timeout = matches!(self.origin, Origin::Spawned(_)).then_some(Duration::from_secs(60));
         let client = self.client.clone();
+        let client = client.lock().unwrap();
         let mut early = Vec::new();
-        let info = client.lock().unwrap().wait_ready(
+        let info = client.wait_ready(
             timeout,
-            || self.kernel_exited().then(|| format!("kernel exited during startup{}", self.exit_details())),
+            || {
+                self.note_waiting(waiting);
+                self.startup_abort(&client)
+            },
             |msg| early.push(msg),
         )?;
+        drop(client);
         // Output R printed while starting (`.Rprofile`) can arrive before the
         // kernel answers. A spawned kernel's console shows it as it does any
         // output. An attached console replays the recorded copy instead (see
@@ -558,6 +625,9 @@ impl Repl {
         let msg_id = client.send(Channel::Shell, "execute_request", request)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
+            if let Some(err) = self.startup_abort(&client) {
+                return Err(err);
+            }
             match client.poll(&[Channel::Iopub, Channel::Shell], Duration::from_millis(100))? {
                 Some((Channel::Shell, msg)) if msg.parent_id() == Some(msg_id.as_str()) => break,
                 Some((Channel::Iopub, msg)) if msg.parent_id() != Some(msg_id.as_str()) => self.handle_iopub(&msg),
@@ -568,23 +638,72 @@ impl Repl {
     }
 
     /// The UI comm gives us prompt changes (e.g. `Browse[1]>`) and lets R
-    /// format output to the terminal width.
-    fn open_ui_comm(&mut self) -> Result<()> {
+    /// format output to the terminal width. Ark opens it, and sends the first
+    /// `prompt_state`, once R is at a prompt: after the site and user profiles,
+    /// which run after `kernel_info` is answered, or after the code an
+    /// attached session is busy with. Everything sent later queues behind it
+    /// on ark's shell thread, so this waits for it as long as it takes (a
+    /// renv restore can take minutes), unless Ctrl-C or the kernel ends it.
+    fn open_ui_comm(&mut self, waiting: &mut Waiting) -> Result<()> {
         let client = self.client.clone();
         let client = client.lock().unwrap();
         let comm_id = client.open_comm(UI_COMM_TARGET, json!({ "console_width": self.width }))?;
-        self.ui_comm = Some(comm_id);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Some((_, msg)) = client.poll(&[Channel::Iopub], Duration::from_millis(100))? {
-                let is_prompt = msg.msg_type() == "comm_msg" && msg.content["data"]["method"] == "prompt_state";
-                self.handle_iopub(&msg);
-                if is_prompt {
-                    break;
-                }
+        self.ui_comm = Some(comm_id.clone());
+        loop {
+            if let Some(err) = self.startup_abort(&client) {
+                return Err(err);
+            }
+            self.note_waiting(waiting);
+            let Some((_, msg)) = client.poll(&[Channel::Iopub], Duration::from_millis(100))? else {
+                continue;
+            };
+            // An attached console replays the recorded copy instead (see
+            // `replay_startup_output`).
+            if matches!(self.origin, Origin::Attached(_)) && is_startup_output(&msg) {
+                continue;
+            }
+            let is_prompt = msg.msg_type() == "comm_msg"
+                && msg.content["comm_id"] == comm_id.as_str()
+                && msg.content["data"]["method"] == "prompt_state";
+            self.handle_iopub(&msg);
+            if is_prompt {
+                return Ok(());
             }
         }
-        Ok(())
+    }
+
+    /// Why startup has to stop now, if it does: Ctrl-C, a kernel we started
+    /// exited, or an attached kernel stopped answering its heartbeat. (A
+    /// kernel we started is watched through its process instead: its
+    /// heartbeat may not be up yet.)
+    fn startup_abort(&mut self, client: &KernelClient) -> Option<anyhow::Error> {
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Some(StartupInterrupted.into());
+        }
+        if self.kernel_exited() {
+            return Some(anyhow!("kernel exited during startup{}", self.exit_details()));
+        }
+        match &self.origin {
+            Origin::Attached(path) if !client.is_alive() => {
+                Some(anyhow!("the kernel of {} isn't answering", path.display()))
+            },
+            _ => None,
+        }
+    }
+
+    /// Says once, when startup has taken a while, what it's waiting for.
+    fn note_waiting(&mut self, waiting: &mut Waiting) {
+        if waiting.noted || waiting.since.elapsed() < SLOW_STARTUP || !std::io::stdin().is_terminal() {
+            return;
+        }
+        waiting.noted = true;
+        let what = match self.origin {
+            Origin::Spawned(_) => "waiting for R to start (.Rprofile)... Ctrl-C gives up",
+            Origin::Attached(_) => "waiting for R (.Rprofile, or code it's already running)... Ctrl-C gives up",
+        };
+        self.finish_line();
+        self.write(what, Some(Color::DarkGray.normal()));
+        self.finish_line();
     }
 
     /// While the editor waits, a background thread moves IOPub traffic into
@@ -633,10 +752,16 @@ impl Repl {
         let (comm_id, port) = client
             .lock()
             .unwrap()
-            .start_server_comm("ark_dap", Duration::from_secs(15), |msg| self.handle_iopub(msg))?;
+            .start_server_comm("ark_dap", Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
         self.dap_comm = Some(comm_id);
         ide.send(json!({ "type": "dap_port", "port": port }));
         Ok(())
+    }
+
+    /// Fails a startup step with [`StartupInterrupted`] on Ctrl-C.
+    fn interrupt_check(&self) -> impl FnMut() -> Option<anyhow::Error> + use<> {
+        let interrupted = self.interrupted.clone();
+        move || interrupted.load(Ordering::SeqCst).then(|| StartupInterrupted.into())
     }
 
     fn open_lsp(&mut self) -> Result<LspClient> {
@@ -644,7 +769,7 @@ impl Repl {
         let (_, port) = client
             .lock()
             .unwrap()
-            .start_server_comm("lsp", Duration::from_secs(15), |msg| self.handle_iopub(msg))?;
+            .start_server_comm("lsp", Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
         LspClient::connect(port, &std::env::current_dir()?)
     }
 

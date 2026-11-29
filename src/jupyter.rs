@@ -292,47 +292,65 @@ impl KernelClient {
 }
 
 impl KernelClient {
-    /// Sends `kernel_info_request` until both the shell reply and the matching
-    /// IOPub status arrive, which guarantees the IOPub subscription is live.
-    /// `abort` is polled between attempts and fails startup with its message.
     /// Asks `kernel_info` until the kernel answers, and returns the reply.
-    /// Unrelated IOPub messages that arrive meanwhile, such as `.Rprofile`
-    /// output (which has no parent request), go to `on_other`.
+    /// Waits for both the shell reply and an IOPub status for one of the
+    /// requests, which guarantees the IOPub subscription is live. A reply to
+    /// any request this call sent counts: the kernel answers them in turn, so
+    /// one stuck behind a long `execute` is answered as soon as it ends. Until
+    /// the shell answers, requests are resent less and less often, since each
+    /// one only queues behind the first.
+    ///
+    /// `timeout`: `None` waits as long as `abort` allows. `abort` is polled
+    /// between messages and fails startup with its error. Other IOPub
+    /// messages that arrive meanwhile, such as `.Rprofile` output, go to
+    /// `on_other`.
     pub fn wait_ready(
         &self,
-        timeout: Duration,
-        mut abort: impl FnMut() -> Option<String>,
+        timeout: Option<Duration>,
+        mut abort: impl FnMut() -> Option<anyhow::Error>,
         mut on_other: impl FnMut(Message),
     ) -> Result<Value> {
-        let deadline = Instant::now() + timeout;
+        const FIRST_RETRY: Duration = Duration::from_millis(500);
+        const MAX_RETRY: Duration = Duration::from_secs(10);
+        let start = Instant::now();
+        let mut sent: Vec<String> = Vec::new();
+        let (mut next_send, mut retry) = (start, FIRST_RETRY);
+        let (mut reply, mut iopub) = (None, false);
         loop {
-            if Instant::now() > deadline {
+            if let Some(timeout) = timeout
+                && start.elapsed() > timeout
+            {
                 bail!("kernel did not become ready within {timeout:?}");
             }
-            if let Some(reason) = abort() {
-                bail!(reason);
+            if let Some(err) = abort() {
+                return Err(err);
             }
-            let id = self.send(Channel::Shell, "kernel_info_request", json!({}))?;
-            let (mut reply, mut iopub) = (None, false);
-            let until = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < until {
-                let Some((channel, msg)) = self.poll(&[Channel::Shell, Channel::Iopub], Duration::from_millis(50))?
-                else {
-                    continue;
-                };
-                if msg.parent_id() != Some(id.as_str()) {
-                    if channel == Channel::Iopub {
-                        on_other(msg);
-                    }
-                    continue;
-                }
-                match channel {
-                    Channel::Shell => reply = Some(msg.content),
-                    _ => iopub = true,
-                }
-                if iopub && let Some(reply) = reply.take() {
-                    return Ok(reply);
-                }
+            if Instant::now() >= next_send {
+                sent.push(self.send(Channel::Shell, "kernel_info_request", json!({}))?);
+                next_send = Instant::now() + retry;
+                retry = (retry * 2).min(MAX_RETRY);
+            }
+            let Some((channel, msg)) = self.poll(&[Channel::Shell, Channel::Iopub], Duration::from_millis(50))? else {
+                continue;
+            };
+            let ours = msg.parent_id().is_some_and(|id| sent.iter().any(|s| s == id));
+            match channel {
+                Channel::Shell if ours => {
+                    reply = Some(msg.content);
+                    // The shell is answering: if IOPub missed this request's
+                    // status (a subscription still connecting), ask again soon.
+                    retry = FIRST_RETRY;
+                    next_send = next_send.min(Instant::now() + FIRST_RETRY);
+                },
+                Channel::Iopub if ours && msg.msg_type() == "status" => iopub = true,
+                // Ark names the shell request in progress as the parent of
+                // whatever it prints, so `.Rprofile` output, which runs while
+                // later requests are answered, can name one of ours.
+                Channel::Iopub => on_other(msg),
+                _ => {},
+            }
+            if iopub && let Some(reply) = reply.take() {
+                return Ok(reply);
             }
         }
     }
@@ -348,16 +366,21 @@ impl KernelClient {
     }
 
     /// Opens a server comm (`lsp`, `ark_dap`) and returns its comm id and the
-    /// TCP port ark reports in `server_started`. Other IOPub traffic goes to `on_other`.
+    /// TCP port ark reports in `server_started`. Other IOPub traffic goes to
+    /// `on_other`. `abort` is polled between messages and fails with its error.
     pub fn start_server_comm(
         &self,
         target: &str,
         timeout: Duration,
+        mut abort: impl FnMut() -> Option<anyhow::Error>,
         mut on_other: impl FnMut(&Message),
     ) -> Result<(String, u16)> {
         let comm_id = self.open_comm(target, json!({ "ip_address": "127.0.0.1" }))?;
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
+            if let Some(err) = abort() {
+                return Err(err);
+            }
             let Some((_, msg)) = self.poll(&[Channel::Iopub], Duration::from_millis(100))? else {
                 continue;
             };
@@ -452,5 +475,71 @@ mod tests {
     #[test]
     fn skips_verification_without_a_key() {
         assert!(decode(&frames(""), None).is_ok());
+    }
+
+    /// A kernel that answers each `kernel_info_request` as ark does when
+    /// `.Rprofile` prints while it answers: output whose parent is that
+    /// request, then busy, idle and the reply.
+    fn fake_kernel() -> ConnectionInfo {
+        let ctx = zmq::Context::new();
+        let shell = ctx.socket(zmq::ROUTER).unwrap();
+        let iopub = ctx.socket(zmq::PUB).unwrap();
+        for s in [&shell, &iopub] {
+            s.set_linger(0).unwrap();
+            s.bind("tcp://127.0.0.1:*").unwrap();
+        }
+        let port = |s: &zmq::Socket| s.get_last_endpoint().unwrap().unwrap().rsplit(':').next().unwrap().parse().unwrap();
+        let info = ConnectionInfo {
+            shell_port: port(&shell),
+            iopub_port: port(&iopub),
+            // Unused by `wait_ready`; nothing listens there.
+            stdin_port: free_port(),
+            control_port: free_port(),
+            hb_port: free_port(),
+            ip: "127.0.0.1".into(),
+            key: String::new(),
+            transport: "tcp".into(),
+            signature_scheme: "hmac-sha256".into(),
+            kernel_name: None,
+        };
+        std::thread::spawn(move || {
+            let _ctx = ctx;
+            loop {
+                let Ok(frames) = shell.recv_multipart(0) else { return };
+                let delim = frames.iter().position(|f| f == DELIMITER).unwrap();
+                let parent = frames[delim + 2].clone();
+                let message = |msg_type: &str, content: Value| -> Vec<Vec<u8>> {
+                    let header = json!({ "msg_id": uuid::Uuid::new_v4().to_string(), "msg_type": msg_type });
+                    let [header, content] = [header, content].map(|v| serde_json::to_vec(&v).unwrap());
+                    vec![DELIMITER.to_vec(), vec![], header, parent.clone(), b"{}".to_vec(), content]
+                };
+                let publish = |frames: Vec<Vec<u8>>| iopub.send_multipart(frames, 0).unwrap();
+                publish(message("stream", json!({ "name": "stdout", "text": "profile output\n" })));
+                publish(message("status", json!({ "execution_state": "busy" })));
+                publish(message("status", json!({ "execution_state": "idle" })));
+                let mut reply = vec![frames[0].clone()];
+                reply.extend(message("kernel_info_reply", json!({ "status": "ok" })));
+                shell.send_multipart(reply, 0).unwrap();
+            }
+        });
+        info
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn wait_ready_passes_on_output_that_names_its_request() {
+        let client = KernelClient::connect(&fake_kernel()).unwrap();
+        let mut other = Vec::new();
+        let reply = client
+            .wait_ready(Some(Duration::from_secs(20)), || None, |msg| other.push(msg))
+            .unwrap();
+        assert_eq!(reply["status"], "ok");
+        // IOPub may miss the first answers while it subscribes, but not the
+        // one that made `wait_ready` return.
+        assert!(other.iter().any(|m| m.msg_type() == "stream"), "{other:?}");
+        assert!(other.iter().all(|m| m.msg_type() != "status" || m.parent_id().is_none()), "{other:?}");
     }
 }
