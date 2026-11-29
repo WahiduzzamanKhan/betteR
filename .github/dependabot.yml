@@ -1,0 +1,9 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Commit messages in the repo's Conventional Commits style.
+    commit-message:
+      prefix: "chore(ci)"
