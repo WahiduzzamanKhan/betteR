@@ -515,6 +515,7 @@ dependencies = [
  "hex",
  "hmac",
  "icy_sixel",
+ "libc",
  "nu-ansi-term",
  "open",
  "png",
