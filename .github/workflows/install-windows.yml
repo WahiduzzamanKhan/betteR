@@ -29,6 +29,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The runners already have the build tools, so the winget path can't run
+      # here. Check that its command line can't restart the machine unasked.
+      - name: winget install doesn't restart without asking
+        shell: pwsh
+        run: |
+          $line = Select-String -Path install.ps1 -Pattern "'--passive', '--wait'" | Select-Object -First 1
+          if (-not $line -or $line.Line -notmatch "'--norestart'") { throw 'the winget --override in install.ps1 lacks --norestart' }
+
       # Without R the script still builds and installs better, and only skips
       # running R, so a missing ARM64 R build doesn't stop the job.
       - uses: r-lib/actions/setup-r@v2
@@ -55,3 +63,20 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (-not (Test-Path "$env:CARGO_HOME\bin\better.exe")) { throw 'better.exe was not installed into the new CARGO_HOME' }
           if (-not [Environment]::GetEnvironmentVariable('R_HOME', 'User')) { throw 'R_HOME was not set from the registry' }
+
+      - name: install.ps1 leaves R_HOME alone when startup.r_home is configured
+        if: ${{ matrix.fresh }}
+        shell: powershell
+        run: |
+          $env:Path = ($env:Path -split ';' | Where-Object { $_ -notmatch '\\R(\\|-)|\\\.cargo\\bin' }) -join ';'
+          Remove-Item Env:R_HOME -ErrorAction SilentlyContinue
+          [Environment]::SetEnvironmentVariable('R_HOME', $null, 'User')
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'cargo'
+          $env:RUSTUP_HOME = Join-Path $env:RUNNER_TEMP 'rustup'
+          $rhome = (Get-ItemProperty 'HKLM:\SOFTWARE\R-core\R', 'HKCU:\SOFTWARE\R-core\R' -ErrorAction SilentlyContinue).InstallPath | Select-Object -First 1
+          if (-not $rhome) { throw 'R is not in the registry' }
+          $env:BETTER_CONFIG = Join-Path $env:RUNNER_TEMP 'config.toml'
+          Set-Content $env:BETTER_CONFIG ("[startup]`nr_home = '" + $rhome + "'")
+          powershell -ExecutionPolicy Bypass -File install.ps1 -Yes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ([Environment]::GetEnvironmentVariable('R_HOME', 'User')) { throw 'R_HOME was set although startup.r_home is configured' }

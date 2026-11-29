@@ -151,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 - installs Rust with rustup, if it isn't installed;
 - builds `better` for your R's architecture (x64 or ARM64), and on Windows on ARM sets up the Clang compiler environment the build needs there;
 - installs `better.exe` into `%USERPROFILE%\.cargo\bin`, which rustup puts on your `PATH`, and checks that R runs in it;
-- offers to set `R_HOME` if R can only be found in the registry, as after a normal R install, because `better` looks for R through `R_HOME` or `PATH`.
+- offers to set `R_HOME` if R can only be found in the registry, as after a normal R install (unless `startup.r_home` in your `config.toml` already names an R), because `better` looks for R through `R_HOME` or `PATH`.
 
 Open a new terminal afterwards, so it picks up the new `PATH` and `R_HOME`. `-Yes` answers yes to every question. To update, pull the latest changes and run `install.ps1` again.
 
