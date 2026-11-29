@@ -94,10 +94,29 @@ fn decode(frames: &[Vec<u8>], key: Option<&[u8]>) -> Result<Message> {
         verify(key, &[header, parent, metadata, content], signature)?;
     }
     Ok(Message {
-        header: serde_json::from_slice(header)?,
-        parent_header: serde_json::from_slice(parent)?,
-        content: serde_json::from_slice(content)?,
+        header: serde_json::from_slice(header).context("header frame")?,
+        parent_header: serde_json::from_slice(parent).context("parent header frame")?,
+        content: serde_json::from_slice(content).context("content frame")?,
     })
+}
+
+/// Receives one message. One that doesn't decode (bad signature, malformed
+/// frames) is reported on stderr and skipped as `Ok(None)`: it's been read off
+/// the socket, and losing one message shouldn't end a session. Interrupted
+/// waits (`EINTR`) are `Ok(None)` too. Other socket errors are returned.
+fn recv_decoded(socket: &zmq::Socket, key: Option<&[u8]>) -> Result<Option<Message>> {
+    let frames = match socket.recv_multipart(0) {
+        Ok(frames) => frames,
+        Err(zmq::Error::EINTR) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    match decode(&frames, key) {
+        Ok(msg) => Ok(Some(msg)),
+        Err(err) => {
+            eprintln!("better: ignored a kernel message that couldn't be decoded: {err:#}");
+            Ok(None)
+        },
+    }
 }
 
 /// A listen-only IOPub subscriber.
@@ -123,8 +142,9 @@ impl IopubListener {
         })
     }
 
-    pub fn recv(&self) -> Result<Message> {
-        decode(&self.socket.recv_multipart(0)?, self.key.as_deref())
+    /// The next message, or `None` for one that was skipped (see [`recv_decoded`]).
+    pub fn recv(&self) -> Result<Option<Message>> {
+        recv_decoded(&self.socket, self.key.as_deref())
     }
 }
 
@@ -245,11 +265,8 @@ impl KernelClient {
         Ok(msg_id)
     }
 
-    fn recv(&self, channel: Channel) -> Result<Message> {
-        decode(&self.socket(channel).recv_multipart(0)?, self.key.as_deref())
-    }
-
-    /// Waits up to `timeout` for a message on any of `channels`.
+    /// Waits up to `timeout` for a message on any of `channels`. `None` when
+    /// none came, or one came that didn't decode (see [`recv_decoded`]).
     pub fn poll(&self, channels: &[Channel], timeout: Duration) -> Result<Option<(Channel, Message)>> {
         let mut items: Vec<zmq::PollItem> = channels
             .iter()
@@ -267,7 +284,7 @@ impl KernelClient {
         let ready = items.iter().position(|i| i.is_readable());
         drop(items);
         match ready {
-            Some(i) => Ok(Some((channels[i], self.recv(channels[i])?))),
+            Some(i) => Ok(recv_decoded(self.socket(channels[i]), self.key.as_deref())?.map(|msg| (channels[i], msg))),
             None => Ok(None),
         }
     }
@@ -385,14 +402,19 @@ impl KernelClient {
                 continue;
             };
             let data = &msg.content["data"];
-            if msg.msg_type() == "comm_msg" && msg.content["comm_id"] == comm_id.as_str() {
-                if data["method"] == "server_started"
-                    && let Some(port) = data["params"]["port"].as_u64()
-                {
-                    return Ok((comm_id, port as u16));
-                }
-            } else {
-                on_other(&msg);
+            let ours = msg.content["comm_id"] == comm_id.as_str();
+            match msg.msg_type() {
+                "comm_msg" if ours => {
+                    if data["method"] == "server_started"
+                        && let Some(port) = data["params"]["port"].as_u64()
+                    {
+                        let port = u16::try_from(port).with_context(|| format!("ark reported port {port} for its {target} server"))?;
+                        return Ok((comm_id, port));
+                    }
+                },
+                // Ark closes the comm when its server failed to start.
+                "comm_close" if ours => bail!("ark could not start its {target} server"),
+                _ => on_other(&msg),
             }
         }
         bail!("ark did not start its {target} server")
@@ -412,7 +434,12 @@ fn spawn_heartbeat(ctx: zmq::Context, endpoint: String, alive: Arc<AtomicBool>) 
         let mut misses = 0;
         let mut sock = make();
         loop {
-            let Some(s) = sock.as_ref() else { return };
+            let Some(s) = sock.as_ref() else {
+                // No socket, so no way to tell: say the kernel is gone
+                // rather than leave it looking alive forever.
+                alive.store(false, Ordering::Relaxed);
+                return;
+            };
             let ok = s.send("ping", 0).is_ok() && matches!(s.poll(zmq::POLLIN, 3000), Ok(n) if n > 0);
             if ok && s.recv_bytes(0).is_ok() {
                 misses = 0;
@@ -481,27 +508,7 @@ mod tests {
     /// `.Rprofile` prints while it answers: output whose parent is that
     /// request, then busy, idle and the reply.
     fn fake_kernel() -> ConnectionInfo {
-        let ctx = zmq::Context::new();
-        let shell = ctx.socket(zmq::ROUTER).unwrap();
-        let iopub = ctx.socket(zmq::PUB).unwrap();
-        for s in [&shell, &iopub] {
-            s.set_linger(0).unwrap();
-            s.bind("tcp://127.0.0.1:*").unwrap();
-        }
-        let port = |s: &zmq::Socket| s.get_last_endpoint().unwrap().unwrap().rsplit(':').next().unwrap().parse().unwrap();
-        let info = ConnectionInfo {
-            shell_port: port(&shell),
-            iopub_port: port(&iopub),
-            // Unused by `wait_ready`; nothing listens there.
-            stdin_port: free_port(),
-            control_port: free_port(),
-            hb_port: free_port(),
-            ip: "127.0.0.1".into(),
-            key: String::new(),
-            transport: "tcp".into(),
-            signature_scheme: "hmac-sha256".into(),
-            kernel_name: None,
-        };
+        let (ctx, shell, iopub, info) = fake_sockets();
         std::thread::spawn(move || {
             let _ctx = ctx;
             loop {
@@ -509,9 +516,9 @@ mod tests {
                 let delim = frames.iter().position(|f| f == DELIMITER).unwrap();
                 let parent = frames[delim + 2].clone();
                 let message = |msg_type: &str, content: Value| -> Vec<Vec<u8>> {
-                    let header = json!({ "msg_id": uuid::Uuid::new_v4().to_string(), "msg_type": msg_type });
-                    let [header, content] = [header, content].map(|v| serde_json::to_vec(&v).unwrap());
-                    vec![DELIMITER.to_vec(), vec![], header, parent.clone(), b"{}".to_vec(), content]
+                    let mut frames = message(msg_type, content);
+                    frames[3] = parent.clone();
+                    frames
                 };
                 let publish = |frames: Vec<Vec<u8>>| iopub.send_multipart(frames, 0).unwrap();
                 publish(message("stream", json!({ "name": "stdout", "text": "profile output\n" })));
@@ -523,6 +530,103 @@ mod tests {
             }
         });
         info
+    }
+
+    /// A kernel's shell (ROUTER) and IOPub (PUB) sockets, bound on loopback,
+    /// and connection info for them. Nothing listens on the other ports.
+    fn fake_sockets() -> (zmq::Context, zmq::Socket, zmq::Socket, ConnectionInfo) {
+        let ctx = zmq::Context::new();
+        let shell = ctx.socket(zmq::ROUTER).unwrap();
+        let iopub = ctx.socket(zmq::PUB).unwrap();
+        for s in [&shell, &iopub] {
+            s.set_linger(0).unwrap();
+            s.bind("tcp://127.0.0.1:*").unwrap();
+        }
+        let port = |s: &zmq::Socket| s.get_last_endpoint().unwrap().unwrap().rsplit(':').next().unwrap().parse().unwrap();
+        let info = ConnectionInfo {
+            shell_port: port(&shell),
+            iopub_port: port(&iopub),
+            stdin_port: free_port(),
+            control_port: free_port(),
+            hb_port: free_port(),
+            ip: "127.0.0.1".into(),
+            key: String::new(),
+            transport: "tcp".into(),
+            signature_scheme: "hmac-sha256".into(),
+            kernel_name: None,
+        };
+        (ctx, shell, iopub, info)
+    }
+
+    /// Unsigned frames of a message whose header has `msg_type`.
+    fn message(msg_type: &str, content: Value) -> Vec<Vec<u8>> {
+        let header = json!({ "msg_id": uuid::Uuid::new_v4().to_string(), "msg_type": msg_type });
+        let [header, content] = [header, content].map(|v| serde_json::to_vec(&v).unwrap());
+        vec![DELIMITER.to_vec(), vec![], header, b"{}".to_vec(), b"{}".to_vec(), content]
+    }
+
+    #[test]
+    fn an_undecodable_message_is_skipped_not_fatal() {
+        let (ctx, shell, _iopub, info) = fake_sockets();
+        std::thread::spawn(move || {
+            let _ctx = ctx;
+            let frames = shell.recv_multipart(0).unwrap();
+            let mut garbage = vec![frames[0].clone()];
+            garbage.extend(message("status", json!({})));
+            garbage[3] = b"not json".to_vec();
+            shell.send_multipart(garbage, 0).unwrap();
+            let mut good = vec![frames[0].clone()];
+            good.extend(message("kernel_info_reply", json!({})));
+            shell.send_multipart(good, 0).unwrap();
+            // Keep the socket open until the client is done.
+            let _ = shell.recv_multipart(0);
+        });
+        let client = KernelClient::connect(&info).unwrap();
+        client.send(Channel::Shell, "kernel_info_request", json!({})).unwrap();
+        let t = Duration::from_secs(10);
+        assert!(client.poll(&[Channel::Shell], t).unwrap().is_none());
+        let (_, msg) = client.poll(&[Channel::Shell], t).unwrap().unwrap();
+        assert_eq!(msg.msg_type(), "kernel_info_reply");
+    }
+
+    /// A kernel that answers a server comm's `comm_open` by publishing, until
+    /// the test ends: `comm_close` for target `fails`, a `server_started`
+    /// with an impossible port for `huge`. Repeated, since a subscription
+    /// that's still connecting misses messages.
+    fn server_comm_kernel() -> ConnectionInfo {
+        let (ctx, shell, iopub, info) = fake_sockets();
+        std::thread::spawn(move || {
+            let _ctx = ctx;
+            let frames = shell.recv_multipart(0).unwrap();
+            let delim = frames.iter().position(|f| f == DELIMITER).unwrap();
+            let content: Value = serde_json::from_slice(&frames[delim + 5]).unwrap();
+            let comm_id = &content["comm_id"];
+            let reply = match content["target_name"].as_str() {
+                Some("fails") => message("comm_close", json!({ "comm_id": comm_id, "data": {} })),
+                _ => message(
+                    "comm_msg",
+                    json!({ "comm_id": comm_id, "data": { "method": "server_started", "params": { "port": 70000 } } }),
+                ),
+            };
+            for _ in 0..1000 {
+                if iopub.send_multipart(reply.clone(), 0).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        info
+    }
+
+    #[test]
+    fn start_server_comm_fails_as_soon_as_ark_closes_the_comm() {
+        for (target, expected) in [("fails", "could not start its fails server"), ("huge", "port 70000")] {
+            let client = KernelClient::connect(&server_comm_kernel()).unwrap();
+            let start = Instant::now();
+            let err = client.start_server_comm(target, Duration::from_secs(15), || None, |_| {}).unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+            assert!(start.elapsed() < Duration::from_secs(10), "waited {:?}", start.elapsed());
+        }
     }
 
     fn free_port() -> u16 {

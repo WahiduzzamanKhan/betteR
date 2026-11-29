@@ -40,7 +40,9 @@ pub fn run(info: &ConnectionInfo) -> Result<()> {
     // Close our lsp comm: ark runs a server thread per comm, and the language
     // client restarts this bridge often.
     let _ = client.send(Channel::Shell, "comm_close", serde_json::json!({ "comm_id": comm_id, "data": {} }));
-    // Keep the Jupyter connection (and its heartbeat) alive until the bridge ends.
+    // The client has to live until the `comm_close` above is sent; dropping
+    // it closes the Jupyter sockets. (Its heartbeat thread keeps pinging
+    // until the process exits, which it does next.)
     drop(client);
     copied
 }
