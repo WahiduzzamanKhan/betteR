@@ -285,6 +285,19 @@ if not WINDOWS:
     ok, out = t.run("22 + 1")
     check("Alt-Enter inserts a newline", not ran_early and ok and "[1] 12" in out and "[1] 23" in out, out)
 
+    # Typed ahead while R is busy: the keys wait, unechoed and untranslated,
+    # for the next prompt. In the terminal's cooked mode, ESC CR would echo as
+    # `^[` and arrive as ESC LF, which reedline reads as Ctrl-Alt-J (a `j`).
+    t.raw = ""
+    t.send("Sys.sleep(2)\r")
+    t.expect(r"\x1b\[\?2004l", timeout=10)
+    t.idle(0.5)
+    t.send("33 + 1\x1b\r44 + 1\r")
+    ok = t.expect(READY, TOP, READY, TOP, timeout=20)
+    out = ANSI.sub("", t.raw + t.buf)
+    check("keys typed while R is busy keep Alt-Enter's newline",
+          ok and "^[" not in out and "[1] 34" in out and "[1] 45" in out and "not found" not in out, out)
+
 t.run("y <- mtcars")
 t.raw = ""
 t.send("y$cy\t")
@@ -773,6 +786,22 @@ t.send(f"tools::pskill(Sys.getpid(), tools::{'SIGTERM' if WINDOWS else 'SIGKILL'
 crashed = t.expect("R session ended abnormally", timeout=30) if not WINDOWS else True
 status = t.p.wait()
 check("the console exits 1 when R crashes", crashed and status == 1, (status, ANSI.sub("", t.raw + t.buf)))
+
+# A log that an earlier session wrote to (`--log` reused) doesn't tell how this one ended.
+OLD_LOG = ("  2026-11-20T08:00:00.000001Z ERROR  Panic! In file '/x/start.rs' at line 55: Unsupported R version 4.1.2\n"
+           "Backtrace:\n\n  2026-11-20T08:00:00.000002Z ERROR  Can't connect\n")
+with tempfile.TemporaryDirectory() as d:
+    reused = os.path.join(d, "ark.log")
+    with open(reused, "w") as f:
+        f.write(OLD_LOG)
+    r = piped("q(status = 3)", ["--log", reused])
+    check("q(status = 3) with a reused --log that holds an old panic exits 3, without a crash message",
+          r.returncode == 3 and "abnormally" not in r.stderr, (r.returncode, r.stderr[-300:]))
+    if not WINDOWS:
+        r = piped("tools::pskill(Sys.getpid(), tools::SIGKILL)", ["--log", reused])
+        check("a crash with a reused --log doesn't report the old panic",
+              r.returncode == 1 and "R session ended abnormally" in r.stderr and "Unsupported R version" not in r.stderr,
+              (r.returncode, r.stderr[-300:]))
 
 r = subprocess.run([BIN, "--print-config", "--set", "completion.popup=tab"], capture_output=True, text=True,
                    env=isolated_env({"BETTER_SHIFT_ENTER": "1"}), timeout=30)

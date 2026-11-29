@@ -15,6 +15,8 @@ mod plots;
 mod proxy;
 mod repl;
 mod startup;
+#[cfg(unix)]
+mod typeahead;
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
@@ -226,6 +228,9 @@ fn run() -> Result<i32> {
         None => None,
     };
     let client = KernelClient::connect(&info)?;
+    // From before the banner, so keys typed as soon as it shows are kept too.
+    #[cfg(unix)]
+    let _typeahead = typeahead::Typeahead::keep();
     let mut repl = Repl::start(client, origin, settings, interrupted, ide)?;
 
     if std::io::stdin().is_terminal() {
