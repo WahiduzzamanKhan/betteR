@@ -139,6 +139,17 @@ pub struct Repl {
     interrupted: Arc<AtomicBool>,
     /// Text written since the last newline, so input prompts can continue it.
     partial_line: String,
+    /// `partial_line` was written to stderr (piped mode), so a newline closing
+    /// it goes there too.
+    partial_on_stderr: bool,
+    /// Standard input is a terminal. Otherwise this is a batch run: R's
+    /// stderr, errors and notes go to stderr, and nothing is asked or opened.
+    interactive: bool,
+    /// Paint stdout / stderr: only when it is a terminal and `NO_COLOR` is unset.
+    color_out: bool,
+    color_err: bool,
+    /// Stdout's reader has gone away (`better < s.R | head`); the script stops.
+    pipe_closed: bool,
     width: u16,
     ide: Option<Arc<Ide>>,
     dap_comm: Option<String>,
@@ -332,6 +343,11 @@ impl Repl {
             ui_comm: None,
             interrupted,
             partial_line: String::new(),
+            partial_on_stderr: false,
+            interactive: std::io::stdin().is_terminal(),
+            color_out: wants_color(&std::io::stdout()),
+            color_err: wants_color(&std::io::stderr()),
+            pipe_closed: false,
             width: terminal_width(),
             ide: None,
             dap_comm: None,
@@ -347,7 +363,8 @@ impl Repl {
             echo_highlighter: RHighlighter::new(),
             running_typed_input: false,
             plots: Arc::new(PlotRelay::new(None)),
-            image_protocol: detect_image_protocol(settings.inline_plots()),
+            // Escapes drawn into a file or pipe would corrupt it.
+            image_protocol: if std::io::stdout().is_terminal() { detect_image_protocol(settings.inline_plots()) } else { None },
             held_debug: None,
             settings,
         };
@@ -928,6 +945,13 @@ impl Repl {
     /// Standalone: interactive output (htmlwidgets, Shiny, help, files) goes to
     /// `$BROWSER`, or the system's default opener.
     fn open_externally(&mut self, target: &str, title: &str) {
+        if !self.interactive {
+            // A batch run has no one to look at it, and a server could block it.
+            self.clear_prompt();
+            self.finish_line();
+            self.write(&format!("[{title}: not opened in a non-interactive run: {target}]"), Some(Color::DarkGray.normal()));
+            return self.finish_line();
+        }
         let from_browser = std::env::var("BROWSER")
             .ok()
             .is_some_and(|b| browser_commands(&b, target).into_iter().any(|(program, args)| launch(&program, &args)));
@@ -1004,6 +1028,10 @@ impl Repl {
         let result = self.execute_all(code, None, false);
         self.finish_line();
         let session = self.shutdown();
+        if self.pipe_closed {
+            // Quiet and successful, as for any filter whose reader left.
+            return Ok(0);
+        }
         let script = match result? {
             Outcome::Done { interrupted: true, .. } => INTERRUPTED_EXIT_CODE,
             Outcome::Done { error, .. } => i32::from(error),
@@ -1057,6 +1085,12 @@ impl Repl {
             }
             if self.kernel_gone_with(&client) {
                 return Ok(Outcome::KernelGone);
+            }
+            if self.pipe_closed {
+                // Nobody reads the output any more: stop R's code, and let the
+                // caller shut down gracefully.
+                client.send(Channel::Control, "interrupt_request", json!({}))?;
+                return Ok(Outcome::Done { error: false, interrupted: true });
             }
             if self.held_debug.as_ref().is_some_and(|(_, since)| since.elapsed() > DEBUG_HOLD) {
                 self.release_debug(false);
@@ -1190,7 +1224,13 @@ impl Repl {
         self.release_debug(false);
         // Re-draw any partial output line (e.g. `cat("Name? ")`) as part of the prompt.
         let full_prompt = format!("{}{}", std::mem::take(&mut self.partial_line), prompt);
-        if !full_prompt.is_empty() {
+        // Piped mode has no editor to redraw it: the prompt is output, and
+        // is answered with an empty line.
+        if self.input_editor.is_none() {
+            if !full_prompt.is_empty() {
+                self.emit(&format!("{full_prompt}\n"), None);
+            }
+        } else if !full_prompt.is_empty() {
             print!("\r\x1b[2K");
         }
 
@@ -1302,12 +1342,15 @@ impl Repl {
             return;
         }
         self.clear_prompt();
-        let mut out = std::io::stdout().lock();
-        let _ = match style {
-            Some(style) => write!(out, "{}", style.paint(text)),
-            None => write!(out, "{text}"),
+        // In a batch run, what is styled (R's stderr, errors, messages, notes)
+        // is not output: it goes to stderr.
+        let to_err = !self.interactive && style.is_some();
+        let painted = match style {
+            Some(style) if if to_err { self.color_err } else { self.color_out } => style.paint(text).to_string(),
+            _ => text.to_string(),
         };
-        let _ = out.flush();
+        self.put(to_err, &painted);
+        self.partial_on_stderr = to_err;
         match text.rfind('\n') {
             Some(i) => self.partial_line = text[i + 1..].to_string(),
             None => self.partial_line.push_str(text),
@@ -1316,8 +1359,23 @@ impl Repl {
 
     fn finish_line(&mut self) {
         if !self.partial_line.is_empty() {
-            println!();
+            self.put(self.partial_on_stderr, "\n");
             self.partial_line.clear();
+        }
+    }
+
+    /// Writes and flushes to stdout or stderr. A closed stdout (`| head`) is
+    /// noted in `pipe_closed` instead of panicking; other failures are ignored.
+    fn put(&mut self, to_err: bool, text: &str) {
+        let result = if to_err {
+            let mut out = std::io::stderr().lock();
+            write!(out, "{text}").and_then(|()| out.flush())
+        } else {
+            let mut out = std::io::stdout().lock();
+            write!(out, "{text}").and_then(|()| out.flush())
+        };
+        if !to_err && result.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) && !self.interactive {
+            self.pipe_closed = true;
         }
     }
 
@@ -1557,6 +1615,12 @@ fn read_password(prompt: &str) -> Result<Option<String>> {
     crossterm::terminal::disable_raw_mode()?;
     println!();
     Ok(result)
+}
+
+/// Whether to paint output sent to `stream`: only a terminal, and not when
+/// `NO_COLOR` asks for none.
+fn wants_color(stream: &impl IsTerminal) -> bool {
+    stream.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
 /// Where output starts to look like R's debugger lines: a line starting with

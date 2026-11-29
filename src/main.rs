@@ -217,6 +217,9 @@ fn run() -> Result<i32> {
     }
     settings.print_warnings();
 
+    // A piped script is read, and checked, before the kernel is started.
+    let script = if std::io::stdin().is_terminal() { None } else { Some(read_script()?) };
+
     // Ctrl-C outside of line editing (i.e. while R is busy) interrupts the
     // kernel rather than killing the console. While the console starts, it
     // gives up (`StartupInterrupted`).
@@ -253,11 +256,19 @@ fn run() -> Result<i32> {
     let _typeahead = typeahead::Typeahead::keep();
     let mut repl = Repl::start(client, origin, settings, interrupted, ide)?;
 
-    if std::io::stdin().is_terminal() {
-        repl.run()
-    } else {
-        let mut code = String::new();
-        std::io::stdin().read_to_string(&mut code)?;
-        repl.run_script(&code)
+    match script {
+        None => repl.run(),
+        Some(code) => repl.run_script(&code),
     }
+}
+
+/// Reads the script on stdin. A leading UTF-8 byte order mark is dropped, and
+/// text that isn't UTF-8 is an error that says where.
+fn read_script() -> Result<String> {
+    let mut bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut bytes).context("can't read the script from standard input")?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    String::from_utf8(bytes.to_vec()).map_err(|err| {
+        anyhow::anyhow!("the script on standard input isn't valid UTF-8 (first bad byte at offset {})", err.utf8_error().valid_up_to())
+    })
 }

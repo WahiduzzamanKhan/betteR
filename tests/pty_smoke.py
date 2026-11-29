@@ -838,6 +838,33 @@ r = piped('cat("before\\n"); q(status = 3); cat("after\\n")')
 check("piped q(status = 3) exits 3, without a crash message",
       r.returncode == 3 and "before" in r.stdout and "after" not in r.stdout and "abnormally" not in r.stderr,
       (r.returncode, r.stdout[-300:], r.stderr[-300:]))
+# Piped mode (#12): stdout is only R's output, free of escapes; errors, notes and
+# prompts go where a script expects them; nothing is opened.
+open(OPENED, "w").close()
+r = piped('cat("out\\n")\ncat("err\\n", file = stderr())\nx <- readline("Name? ")\nplot(1:3)\n'
+          'utils::browseURL("http://example.invalid/")\nstop("boom")\n',
+          env=isolated_env({"BROWSER": FAKE_BROWSER, "NO_COLOR": ""}), args=["--set", "startup.inline_plots=iterm"])
+check("piped stdout holds R's stdout and prompts, no escapes",
+      r.returncode == 1 and "out" in r.stdout and "Name?" in r.stdout and "\x1b" not in r.stdout
+      and "err" not in r.stdout and "boom" not in r.stdout, (r.returncode, r.stdout[-300:]))
+check("piped stderr holds R's stderr, errors and notes, plain",
+      "err" in r.stderr and "boom" in r.stderr and "not opened" in r.stderr and "\x1b" not in r.stderr
+      and "]1337" not in r.stdout, r.stderr[-400:])
+check("piped mode opens no browser", not os.path.exists(OPENED) or read_text(OPENED).strip() == "",
+      read_text(OPENED) if os.path.exists(OPENED) else "")
+r = subprocess.run([BIN], input=b'x <- "\xff"\n', capture_output=True, timeout=60, env=isolated_env())
+check("a non-UTF-8 script fails up front, with the offset",
+      r.returncode == 1 and b"isn't valid UTF-8" in r.stderr and b"offset" in r.stderr, r.stderr[-300:])
+if not WINDOWS:
+    p = subprocess.Popen([BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=isolated_env())
+    p.stdin.write(b'for (i in 1:100000) cat("line", i, "\\n")\n')
+    p.stdin.close()
+    p.stdout.readline()
+    p.stdout.close()
+    err = p.stderr.read()
+    check("a closed stdout ends the run quietly, with status 0",
+          p.wait(timeout=60) == 0 and b"panicked" not in err, err[-300:])
+
 _quiet = isolated_env()
 del _quiet["BETTER_CONFIG"]
 r = piped(".Last <- function() Sys.sleep(4)\n1 + 1", env=_quiet)
