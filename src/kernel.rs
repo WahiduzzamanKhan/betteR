@@ -318,6 +318,8 @@ fn start(
     // nothing in the kernel handles it, so it would end the kernel. A new
     // process group ignores it. The console turns Ctrl-C into an
     // `interrupt_request` instead, just as on Unix, where ark blocks SIGINT.
+    // Ctrl-Break is not covered by the group; the kernel handles it itself
+    // (`ignore_ctrl_break` in kernel_mode.rs).
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
