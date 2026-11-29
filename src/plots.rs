@@ -71,6 +71,9 @@ pub struct PlotRelay {
     pending_rpc: Mutex<HashMap<String, Value>>,
     /// Data explorer comms ark opened, which the IDE shows and addresses by id.
     data_comms: Mutex<HashSet<String>>,
+    /// Standalone: comms to close, which the thread that owns the client
+    /// sends from [`PlotRelay::send_requests`].
+    pending_closes: Mutex<Vec<String>>,
 }
 
 impl PlotRelay {
@@ -85,6 +88,7 @@ impl PlotRelay {
             pending: Mutex::new(HashMap::new()),
             pending_rpc: Mutex::new(HashMap::new()),
             data_comms: Mutex::new(HashSet::new()),
+            pending_closes: Mutex::new(Vec::new()),
         }
     }
 
@@ -102,6 +106,30 @@ impl PlotRelay {
 
     pub fn set_variables_comm(&self, comm_id: &str) {
         *self.variables_comm.lock().unwrap() = Some(comm_id.to_string());
+    }
+
+    /// Records a new plot comm. Standalone, nothing but the latest plot is
+    /// ever shown, so the previous comm is queued to close: ark drops a plot's
+    /// recording only when its comm closes. Hosted, the IDE's `plot_close`
+    /// owns that.
+    fn track_plot(&self, comm_id: &str) {
+        let mut comms = self.comms.lock().unwrap();
+        if self.ide.is_none() {
+            let mut pending = self.pending_closes.lock().unwrap();
+            pending.extend(comms.drain());
+        }
+        comms.insert(comm_id.to_string());
+    }
+
+    /// The comms still open at exit: the help and variables comms the console
+    /// opened, and the plot and data explorer comms it relays.
+    pub fn console_comms(&self) -> Vec<String> {
+        let help = self.help_comm.lock().unwrap().clone();
+        let variables = self.variables_comm.lock().unwrap().clone();
+        let mut ids: Vec<String> = help.into_iter().chain(variables).collect();
+        ids.extend(self.comms.lock().unwrap().iter().cloned());
+        ids.extend(self.data_comms.lock().unwrap().iter().cloned());
+        ids
     }
 
     pub fn handle(&self, msg: &Message) -> PlotEvent {
@@ -136,7 +164,7 @@ impl PlotRelay {
             "comm_msg" if self.ui_comm.lock().unwrap().as_deref() == Some(comm_id) => self.handle_ui(&c["data"]),
             "comm_msg" if self.help_comm.lock().unwrap().as_deref() == Some(comm_id) => self.handle_help(msg),
             "comm_open" if c["target_name"] == PLOT_COMM_TARGET => {
-                self.comms.lock().unwrap().insert(comm_id.to_string());
+                self.track_plot(comm_id);
                 self.announce("plot_open", comm_id, &c["data"]["pre_render"])
             },
             "comm_msg" if self.comms.lock().unwrap().contains(comm_id) => {
@@ -167,6 +195,9 @@ impl PlotRelay {
             // when the variable changes and closes the comm when it's gone.
             "comm_open" if c["target_name"] == DATA_EXPLORER_COMM_TARGET => {
                 let Some(ide) = &self.ide else {
+                    // Nobody can see this table; ark would keep it and
+                    // recompute it after every execution.
+                    self.pending_closes.lock().unwrap().push(comm_id.to_string());
                     return PlotEvent::Note("[View(): the data viewer only works in VS Code, with the betteR extension]");
                 };
                 self.data_comms.lock().unwrap().insert(comm_id.to_string());
@@ -276,6 +307,10 @@ impl PlotRelay {
 
     /// Sends the IDE's queued plot requests (render, size hints, close) to the kernel.
     pub fn send_requests(&self, client: &KernelClient) {
+        let closes = std::mem::take(&mut *self.pending_closes.lock().unwrap());
+        for comm_id in closes {
+            let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
+        }
         let Some(ide) = &self.ide else { return };
         for req in ide.take_plot_requests() {
             let comm_id = req["comm_id"].as_str().unwrap_or_default();
@@ -520,6 +555,27 @@ mod tests {
         assert_eq!(pad_base64("QUJDRA"), "QUJDRA==");
         assert_eq!(pad_base64("QUJD\nRA=="), "QUJDRA==");
         assert_eq!(normalized(&json!({ "data": "QQ", "mime_type": "image/png" }))["data"], "QQ==");
+    }
+
+    #[test]
+    fn console_comms_lists_everything_to_close() {
+        let relay = PlotRelay::new(None);
+        relay.set_help_comm("h");
+        relay.set_variables_comm("v");
+        relay.comms.lock().unwrap().insert("p".into());
+        relay.data_comms.lock().unwrap().insert("d".into());
+        let mut ids = relay.console_comms();
+        ids.sort();
+        assert_eq!(ids, ["d", "h", "p", "v"]);
+    }
+
+    #[test]
+    fn standalone_keeps_only_the_latest_plot_open() {
+        let relay = PlotRelay::new(None);
+        relay.track_plot("a");
+        relay.track_plot("b");
+        assert_eq!(*relay.pending_closes.lock().unwrap(), ["a"]);
+        assert_eq!(relay.console_comms(), ["b"]);
     }
 
     fn detect(vars: &[(&str, &str)]) -> Option<ImageProtocol> {
