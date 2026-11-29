@@ -453,6 +453,79 @@ mod tests {
     }
 
     #[test]
+    fn the_kernel_program_comes_from_the_flag() {
+        assert!(matches!(KernelProgram::from_flag(None), Ok(KernelProgram::BuiltIn)));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        match KernelProgram::from_flag(Some(file.path().to_path_buf())) {
+            Ok(KernelProgram::External(path)) => assert_eq!(path, file.path()),
+            _ => panic!("an existing file is an external ark"),
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-ark");
+        let err = KernelProgram::from_flag(Some(missing.clone())).err().unwrap();
+        assert!(err.to_string().contains("ark binary not found"), "{err}");
+        // A directory is not a binary either.
+        assert!(KernelProgram::from_flag(Some(dir.path().to_path_buf())).is_err());
+    }
+
+    /// A kernel that is a long-lived child process, with its files in a new
+    /// private directory.
+    fn sleeping_kernel(auto_log: bool, clean_exit: bool) -> SpawnedKernel {
+        let dir = private_dir().unwrap();
+        let connection_file = dir.join("kernel.json");
+        let log = dir.join("ark.log");
+        std::fs::write(&connection_file, "{}").unwrap();
+        std::fs::write(crate::startup::path_for(&connection_file), "").unwrap();
+        std::fs::write(&log, "log\n").unwrap();
+        #[cfg(unix)]
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        #[cfg(windows)]
+        let child = Command::new("cmd").args(["/C", "ping -n 60 127.0.0.1 >nul"]).spawn().unwrap();
+        SpawnedKernel { child, connection_file, log_file: ArkLog::new(log), dir, auto_log, clean_exit }
+    }
+
+    #[test]
+    fn dropping_a_kernel_kills_it_and_removes_its_connection_file() {
+        let kernel = sleeping_kernel(false, true);
+        let (dir, connection_file, log) = (kernel.dir.clone(), kernel.connection_file.clone(), kernel.log_file.to_path_buf());
+        let startup = crate::startup::path_for(&connection_file);
+        drop(kernel);
+        assert!(!connection_file.exists() && !startup.exists());
+        // A log passed with `--log` is kept, so its directory stays.
+        assert!(log.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dropping_a_kernel_deletes_a_generated_log_only_after_a_clean_exit() {
+        // Generated log, clean exit: everything goes.
+        let kernel = sleeping_kernel(true, true);
+        let dir = kernel.dir.clone();
+        drop(kernel);
+        assert!(!dir.exists(), "left behind: {:?}", std::fs::read_dir(&dir).map(|d| d.count()));
+
+        // Generated log, crashed: kept for debugging.
+        let kernel = sleeping_kernel(true, false);
+        let (dir, log) = (kernel.dir.clone(), kernel.log_file.to_path_buf());
+        drop(kernel);
+        assert!(log.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stop_kills_a_kernel_that_ignores_the_shutdown() {
+        let mut kernel = sleeping_kernel(false, true);
+        assert!(kernel.stop(Duration::from_millis(100)), "it should have had to be killed");
+        assert!(kernel.has_exited());
+        assert_eq!(kernel.session_end(true), SessionEnd::Stopped);
+        // Already gone: no kill, and no waiting.
+        assert!(!kernel.stop(Duration::from_secs(30)));
+        let dir = kernel.dir.clone();
+        drop(kernel);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn private_dirs_are_new_and_distinct() {
         let a = private_dir().unwrap();
         let b = private_dir().unwrap();

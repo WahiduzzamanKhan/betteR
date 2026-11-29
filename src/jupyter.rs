@@ -504,6 +504,68 @@ mod tests {
         assert!(decode(&frames(""), None).is_ok());
     }
 
+    #[test]
+    fn identity_frames_before_the_delimiter_are_skipped() {
+        let mut with_ids = vec![b"identity-1".to_vec(), b"identity-2".to_vec()];
+        with_ids.extend(signed());
+        assert_eq!(decode(&with_ids, Some(KEY)).unwrap().msg_type(), "status");
+    }
+
+    #[test]
+    fn malformed_messages_are_errors() {
+        // No delimiter at all, and an empty message.
+        let no_delimiter: Vec<Vec<u8>> = signed().into_iter().skip(1).collect();
+        assert!(decode(&no_delimiter, Some(KEY)).unwrap_err().to_string().contains("no delimiter"));
+        assert!(decode(&[], None).is_err());
+        // Too few frames after the delimiter, one short at a time.
+        let full = signed();
+        for len in 1..full.len() {
+            let err = decode(&full[..len], Some(KEY)).unwrap_err();
+            assert!(err.to_string().contains("too few frames"), "{len}: {err}");
+        }
+        // Identity frames don't count towards the frames after the delimiter.
+        let mut short = vec![b"identity".to_vec()];
+        short.extend(full[..full.len() - 1].iter().cloned());
+        assert!(decode(&short, Some(KEY)).is_err());
+    }
+
+    #[test]
+    fn non_json_frames_are_errors() {
+        for broken in [2, 3, 5] {
+            let mut bad = frames("");
+            bad[broken] = b"not json".to_vec();
+            assert!(decode(&bad, None).is_err(), "frame {broken}");
+        }
+        // The metadata frame is signed but never parsed.
+        let mut odd_metadata = frames("");
+        odd_metadata[4] = b"not json".to_vec();
+        assert!(decode(&odd_metadata, None).is_ok());
+    }
+
+    #[test]
+    fn an_empty_key_still_verifies() {
+        // An empty `key` in the connection file means no signing, which the
+        // caller expresses as `None`; `Some(b"")` is a real (empty) HMAC key.
+        let unsigned = frames("");
+        let parts: Vec<&[u8]> = unsigned[2..].iter().map(Vec::as_slice).collect();
+        let sig = sign(Some(b""), &parts);
+        assert_eq!(sig.len(), 64);
+        assert!(decode(&frames(&sig), Some(b"")).is_ok());
+        assert!(decode(&frames(""), Some(b"")).is_err());
+        assert!(decode(&frames(&sig), Some(KEY)).is_err());
+        assert_eq!(sign(None, &parts), "");
+    }
+
+    #[test]
+    fn a_signature_covers_every_signed_frame() {
+        let good = signed();
+        for tampered in 2..6 {
+            let mut bad = good.clone();
+            bad[tampered].extend_from_slice(b" ");
+            assert!(decode(&bad, Some(KEY)).is_err(), "frame {tampered} is not signed");
+        }
+    }
+
     /// A kernel that answers each `kernel_info_request` as ark does when
     /// `.Rprofile` prints while it answers: output whose parent is that
     /// request, then busy, idle and the reply.
