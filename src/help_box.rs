@@ -142,10 +142,14 @@ fn paragraphs(lines: &[&str]) -> Vec<String> {
 }
 
 /// A row of the Arguments table, `| `x` | An R object. |`: `x — An R object.`, name in bold.
+/// R's HTML doesn't escape `|`, so a description may hold some (`(1 | g)`):
+/// only the first cell is split off; the rest of the row is the description.
 fn argument(row: &str) -> Option<Vec<Span>> {
-    let cells: Vec<&str> = row.trim().strip_prefix('|')?.strip_suffix('|')?.split('|').map(str::trim).collect();
-    let [name, text] = cells.as_slice() else { return None };
-    let name = inline_plain(name);
+    let row = row.trim().strip_prefix('|')?;
+    let (name, text) = row.split_once('|')?;
+    let text = text.trim_end();
+    let text = text.strip_suffix('|').unwrap_or(text).trim();
+    let name = inline_plain(name.trim());
     if name.is_empty() || name.chars().all(|c| c == '-') {
         return None;
     }
@@ -154,52 +158,20 @@ fn argument(row: &str) -> Option<Vec<Span>> {
     Some(spans)
 }
 
-/// Inline Markdown as styled text: `code` in colour, **bold**, links as their text.
+/// Inline Markdown as styled text. ark emits `code` and plain text, nothing else.
 fn inline(text: &str) -> Vec<Span> {
-    let text = links_as_text(text);
     let mut spans: Vec<Span> = Vec::new();
     for (i, part) in text.split('`').enumerate() {
-        if i % 2 == 1 {
-            spans.push(Span::new(code(), unescape(part)));
-            continue;
-        }
-        for (j, piece) in part.split("**").enumerate() {
-            let style = if j % 2 == 1 { Style::new().bold() } else { Style::new() };
-            if !piece.is_empty() {
-                spans.push(Span::new(style, unescape(piece)));
-            }
+        let style = if i % 2 == 1 { code() } else { Style::new() };
+        if !part.is_empty() {
+            spans.push(Span::new(style, part));
         }
     }
-    spans.retain(|s| !s.text.is_empty());
     spans
 }
 
 fn inline_plain(text: &str) -> String {
     inline(text).into_iter().map(|s| s.text).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn unescape(text: &str) -> String {
-    text.replace("\\_", "_").replace("\\*", "*")
-}
-
-fn links_as_text(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        match rest[open..].find("](").and_then(|m| rest[open + m..].find(')').map(|c| (m, open + m + c))) {
-            Some((mid, close)) => {
-                out.push_str(&rest[..open]);
-                out.push_str(&rest[open + 1..open + mid]);
-                rest = &rest[close + 1..];
-            },
-            None => {
-                out.push_str(&rest[..=open]);
-                rest = &rest[open + 1..];
-            },
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Word-wraps help into lines at most `width` columns wide. Words longer than
@@ -383,7 +355,7 @@ pub fn beside(list: &str, help: &[String], side: Side) -> String {
             Side::Left => {
                 // The box takes the place of the list's indentation.
                 let skip = help.first().map_or(0, |h| visible_width(h)) + 1;
-                let rest = if row.len() >= skip && row[..skip].chars().all(|c| c == ' ') { &row[skip..] } else { row.as_str() };
+                let rest = if row.get(..skip).is_some_and(|p| p.bytes().all(|b| b == b' ')) { &row[skip..] } else { row.as_str() };
                 let pad = if help_row.is_empty() { " ".repeat(skip) } else { format!("{help_row} ") };
                 format!("{pad}{rest}")
             },
@@ -396,7 +368,7 @@ pub fn beside(list: &str, help: &[String], side: Side) -> String {
 mod tests {
     use super::*;
 
-    pub const MEAN_HELP: &str = "_mean {base}_\n\n## Arithmetic Mean\n\n------\n### Description\n\n\nGeneric function for the (trimmed) arithmetic\nmean.\n\n### Usage\n\n``` r\nmean(x, ...)\n\n## Default S3 method:\nmean(x, trim = 0, na.rm = FALSE, ...)\n```\n\n### Arguments\n\n|     |     |\n| --- | --- |\n| `x` | An **R** object. See [mean](../mean.html). |\n| `trim` | the fraction (0 to 0.5) of observations to be trimmed. |\n";
+    pub const MEAN_HELP: &str = "_mean {base}_\n\n## Arithmetic Mean\n\n------\n### Description\n\n\nGeneric function for the (trimmed) arithmetic\nmean.\n\n### Usage\n\n``` r\nmean(x, ...)\n\n## Default S3 method:\nmean(x, trim = 0, na.rm = FALSE, ...)\n```\n\n### Arguments\n\n|     |     |\n| --- | --- |\n| `x` | An R object. See `mean`. |\n| `trim` | the fraction (0 to 0.5) of observations to be trimmed. |\n";
 
     fn text(lines: &[Vec<Span>]) -> Vec<String> {
         lines.iter().map(|l| l.iter().map(|s| s.text.as_str()).collect()).collect()
@@ -426,7 +398,24 @@ mod tests {
         assert_eq!(help.paragraphs[3][0].style, heading());
         let x = help.paragraphs.iter().find(|p| p.first().is_some_and(|s| s.text == "x")).unwrap();
         assert_eq!(x[0].style, Style::new().bold());
-        assert!(x.iter().any(|s| s.text == "R" && s.style == Style::new().bold()));
+        assert!(x.iter().any(|s| s.text == "mean" && s.style == code()));
+    }
+
+    #[test]
+    fn a_pipe_in_an_argument_description_keeps_the_argument() {
+        let md = "## Fit\n### Arguments\n|     |     |\n| --- | --- |\n| `formula` | a formula, e.g. `y ~ x + (1 | g)`; see [[1]](x) and a ** b. |\n";
+        assert_eq!(
+            text(&wrap(&help_from_markdown("fit", md), 80)),
+            vec!["Fit", "", "Arguments", "formula — a formula, e.g. y ~ x + (1 | g); see [[1]](x) and a ** b."]
+        );
+    }
+
+    #[test]
+    fn beside_on_the_left_survives_wide_rows() {
+        // The row's columns aren't its bytes: slicing at 3 would split "名".
+        let help = vec!["╭─╮".to_string()];
+        assert_eq!(beside("名前", &help, Side::Left), "╭─╮ 名前");
+        assert_eq!(beside("    ab", &help, Side::Left), "╭─╮ ab");
     }
 
     #[test]
