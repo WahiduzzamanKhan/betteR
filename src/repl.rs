@@ -771,8 +771,7 @@ impl Repl {
                 },
             },
             None => {
-                let hint = "[plot: this terminal can't show images; use iTerm2, WezTerm, kitty or \
-                            Windows Terminal, set startup.inline_plots, or the VS Code extension's plot pane]";
+                let hint = crate::plots::no_image_hint();
                 self.write(hint, Some(Color::DarkGray.normal()));
                 self.finish_line();
             },

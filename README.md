@@ -25,7 +25,7 @@ cyl   carb
 - **`browser()` and `debug()`** with a `Browse[1]>` prompt. Enter steps, as in R.
 - **`readline()` and `menu()`** prompts.
 - **Ctrl-C** stops running code without losing your session.
-- **Plots drawn inline** in terminals that support images (iTerm2, WezTerm, kitty, Windows Terminal).
+- **Plots drawn inline** in terminals that support images (iTerm2, WezTerm, kitty, Ghostty, Konsole, Windows Terminal).
 - **Help pages, htmlwidgets (plotly, leaflet, DT…) and Shiny apps** open in your browser.
 - **Scripting:** pipe code in (`echo 'summary(mtcars)' | better`), with exit code 1 on an R error.
 - **Nothing installed into R.** No `languageserver`, `httpgd` or other helper packages.
@@ -194,13 +194,13 @@ g <- function() { z <- 5; browser(); z * 2 }
 g()                      # Browse[1]> prompt: type z, press Enter to step, c to continue
 name <- readline("Name? ")
 Sys.sleep(30)            # then Ctrl-C
-plot(1:10)               # drawn inline in iTerm2, WezTerm, kitty or Windows Terminal
+plot(1:10)               # drawn inline in iTerm2, WezTerm, kitty, Ghostty, Konsole or Windows Terminal
 ?mean                    # opens the help page in your browser
 ```
 
 ### Plots, help and interactive output
 
-- **Plots** are drawn inline in terminals with an image protocol: iTerm2, WezTerm, kitty, and Windows Terminal 1.22 or later (as Sixel). Elsewhere, `better` prints a short note instead. To choose the protocol yourself, or turn images off, use the setting [`startup.inline_plots`](#settings). VS Code's integrated terminal can show them with `startup.inline_plots = "iterm"` and the setting `terminal.integrated.enableImages` turned on.
+- **Plots** are drawn inline in terminals with an image protocol: iTerm2, WezTerm, kitty, Ghostty, Konsole (as Sixel), and Windows Terminal 1.22 or later (as Sixel). Inside tmux or VS Code's terminal nothing is detected, since images don't get through (see below for VS Code). Elsewhere, `better` prints a short note instead. To choose the protocol yourself, or turn images off, use the setting [`startup.inline_plots`](#settings). VS Code's integrated terminal can show them with `startup.inline_plots = "iterm"` and the setting `terminal.integrated.enableImages` turned on.
 - **Help pages** (`?mean`, `help("lm")`, `??regression`), **htmlwidgets** (plotly, leaflet, DT, …) and **Shiny apps** open in your default browser, or in the program named by `$BROWSER`.
 
 ### Settings

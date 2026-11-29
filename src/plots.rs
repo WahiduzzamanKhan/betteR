@@ -7,6 +7,7 @@
 //! output, the variables comm (environment explorer) and generic comm RPCs.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
@@ -415,22 +416,58 @@ pub fn detect_image_protocol(setting: InlinePlots) -> Option<ImageProtocol> {
         InlinePlots::None => return None,
         InlinePlots::Auto => {},
     }
-    let var = |k: &str| std::env::var(k).unwrap_or_default();
-    if var("TERM") == "xterm-kitty" || !var("KITTY_WINDOW_ID").is_empty() {
-        return Some(ImageProtocol::Kitty);
+    detect_from_env(|k| std::env::var(k).unwrap_or_default())
+}
+
+/// Picks the protocol from the environment (`var` returns "" when unset).
+/// `TERM_PROGRAM` decides first, since the other variables are inherited by
+/// anything started from the terminal: tmux drops image sequences, and VS Code
+/// started from kitty or iTerm2 has xterm.js, which can't draw kitty graphics.
+/// The inherited variables count only when `TERM_PROGRAM` is empty or names
+/// the same terminal.
+fn detect_from_env(var: impl Fn(&str) -> String) -> Option<ImageProtocol> {
+    if !var("TMUX").is_empty() {
+        return None;
     }
     match var("TERM_PROGRAM").as_str() {
+        "tmux" | "vscode" | "Apple_Terminal" => None,
         "iTerm.app" | "WezTerm" => Some(ImageProtocol::Iterm),
-        _ if var("LC_TERMINAL") == "iTerm2" => Some(ImageProtocol::Iterm),
-        // Windows Terminal. VS Code started from it inherits `WT_SESSION`, but
-        // sets `TERM_PROGRAM`, so it's ruled out by the arm above.
-        "" if !var("WT_SESSION").is_empty() => Some(ImageProtocol::Sixel),
+        "ghostty" => Some(ImageProtocol::Kitty),
+        "kitty" => Some(ImageProtocol::Kitty),
+        "" => {
+            if var("TERM") == "xterm-kitty" || var("TERM") == "xterm-ghostty" || !var("KITTY_WINDOW_ID").is_empty() {
+                Some(ImageProtocol::Kitty)
+            } else if var("LC_TERMINAL") == "iTerm2" {
+                Some(ImageProtocol::Iterm)
+            } else if !var("WT_SESSION").is_empty() || !var("KONSOLE_VERSION").is_empty() {
+                // Windows Terminal 1.22+ and Konsole both draw Sixel.
+                Some(ImageProtocol::Sixel)
+            } else {
+                None
+            }
+        },
         _ => None,
+    }
+}
+
+/// Why the terminal gets no inline plots, for the note printed instead.
+pub fn no_image_hint() -> &'static str {
+    let tp = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    if std::env::var("TMUX").is_ok_and(|v| !v.is_empty()) || tp == "tmux" {
+        "[plot: tmux can't pass images through; run outside tmux, or set startup.inline_plots]"
+    } else if tp == "vscode" {
+        "[plot: set startup.inline_plots = \"iterm\" and terminal.integrated.enableImages, or use the VS Code extension's plot pane]"
+    } else {
+        "[plot: this terminal can't show images; use iTerm2, WezTerm, kitty, Ghostty, Konsole or \
+         Windows Terminal, set startup.inline_plots, or the VS Code extension's plot pane]"
     }
 }
 
 /// Escape sequence that draws a base64 PNG at the cursor.
 pub fn inline_image(protocol: ImageProtocol, png_base64: &str) -> Result<String> {
+    // Every source (plot comm, display_data) goes through the same normalization.
+    let png_base64 = pad_base64(png_base64);
+    let png_base64 = png_base64.as_str();
     Ok(match protocol {
         ImageProtocol::Iterm => format!("\x1b]1337;File=inline=1;preserveAspectRatio=1:{png_base64}\x07"),
         ImageProtocol::Sixel => sixel(png_base64)?,
@@ -440,11 +477,11 @@ pub fn inline_image(protocol: ImageProtocol, png_base64: &str) -> Result<String>
             let mut out = String::new();
             for (i, chunk) in chunks.iter().enumerate() {
                 let more = u8::from(i + 1 < chunks.len());
-                let chunk = std::str::from_utf8(chunk).unwrap_or_default();
+                let chunk = std::str::from_utf8(chunk).expect("base64 is ASCII");
                 if i == 0 {
-                    out.push_str(&format!("\x1b_Ga=T,f=100,m={more};{chunk}\x1b\\"));
+                    let _ = write!(out, "\x1b_Ga=T,f=100,m={more};{chunk}\x1b\\");
                 } else {
-                    out.push_str(&format!("\x1b_Gm={more};{chunk}\x1b\\"));
+                    let _ = write!(out, "\x1b_Gm={more};{chunk}\x1b\\");
                 }
             }
             out
@@ -483,6 +520,47 @@ mod tests {
         assert_eq!(pad_base64("QUJDRA"), "QUJDRA==");
         assert_eq!(pad_base64("QUJD\nRA=="), "QUJDRA==");
         assert_eq!(normalized(&json!({ "data": "QQ", "mime_type": "image/png" }))["data"], "QQ==");
+    }
+
+    fn detect(vars: &[(&str, &str)]) -> Option<ImageProtocol> {
+        detect_from_env(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()).unwrap_or_default())
+    }
+
+    #[test]
+    fn detects_known_terminals() {
+        use ImageProtocol::*;
+        assert_eq!(detect(&[("TERM_PROGRAM", "iTerm.app")]), Some(Iterm));
+        assert_eq!(detect(&[("TERM_PROGRAM", "WezTerm")]), Some(Iterm));
+        assert_eq!(detect(&[("LC_TERMINAL", "iTerm2")]), Some(Iterm));
+        assert_eq!(detect(&[("TERM", "xterm-kitty")]), Some(Kitty));
+        assert_eq!(detect(&[("KITTY_WINDOW_ID", "3")]), Some(Kitty));
+        assert_eq!(detect(&[("TERM_PROGRAM", "ghostty")]), Some(Kitty));
+        assert_eq!(detect(&[("TERM", "xterm-ghostty")]), Some(Kitty));
+        assert_eq!(detect(&[("KONSOLE_VERSION", "230800")]), Some(Sixel));
+        assert_eq!(detect(&[("WT_SESSION", "x")]), Some(Sixel));
+        assert_eq!(detect(&[("TERM", "xterm-256color")]), None);
+        assert_eq!(detect(&[]), None);
+    }
+
+    #[test]
+    fn inherited_variables_do_not_override_term_program() {
+        // VS Code or tmux started from kitty / iTerm2 / Windows Terminal.
+        assert_eq!(detect(&[("TERM_PROGRAM", "vscode"), ("KITTY_WINDOW_ID", "3"), ("TERM", "xterm-kitty")]), None);
+        assert_eq!(detect(&[("TERM_PROGRAM", "vscode"), ("LC_TERMINAL", "iTerm2")]), None);
+        assert_eq!(detect(&[("TERM_PROGRAM", "vscode"), ("WT_SESSION", "x")]), None);
+        assert_eq!(detect(&[("TERM_PROGRAM", "tmux"), ("KITTY_WINDOW_ID", "3")]), None);
+        assert_eq!(detect(&[("TERM_PROGRAM", "tmux"), ("LC_TERMINAL", "iTerm2")]), None);
+        // Older tmux sets TMUX but not TERM_PROGRAM.
+        assert_eq!(detect(&[("TMUX", "/tmp/tmux-1/default,1,0"), ("KITTY_WINDOW_ID", "3")]), None);
+        assert_eq!(detect(&[("TERM_PROGRAM", "Apple_Terminal"), ("LC_TERMINAL", "iTerm2")]), None);
+    }
+
+    #[test]
+    fn inline_image_normalizes_base64() {
+        assert_eq!(
+            inline_image(ImageProtocol::Iterm, "QUJD\nRA").unwrap(),
+            "\x1b]1337;File=inline=1;preserveAspectRatio=1:QUJDRA==\x07"
+        );
     }
 
     #[test]
