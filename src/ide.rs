@@ -128,6 +128,11 @@ impl Ide {
         Ok(ide)
     }
 
+    /// Whether the IDE has closed the connection (or it failed).
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     pub fn send(&self, msg: Value) {
         let mut line = msg.to_string();
         line.push('\n');
@@ -151,7 +156,7 @@ impl Ide {
 
     /// Sends `message` with a fresh `id` and waits for the IDE's reply to it.
     pub fn request_value(&self, mut message: Value, timeout: Duration) -> Result<Value> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.is_closed() {
             bail!("the IDE closed the connection");
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);

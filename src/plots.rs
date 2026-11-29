@@ -92,8 +92,16 @@ impl PlotRelay {
         }
     }
 
+    /// The IDE channel while it's open. After the IDE rejects the console or
+    /// drops the connection this is `None`, so everything falls back to what
+    /// a console without an IDE does: draw plots inline, open interactive
+    /// output in the browser, close the plot and data comms nobody can see.
+    fn ide(&self) -> Option<&Arc<Ide>> {
+        self.ide.as_ref().filter(|ide| !ide.is_closed())
+    }
+
     pub fn hosted(&self) -> bool {
-        self.ide.is_some()
+        self.ide().is_some()
     }
 
     pub fn set_ui_comm(&self, comm_id: &str) {
@@ -114,7 +122,7 @@ impl PlotRelay {
     /// owns that.
     fn track_plot(&self, comm_id: &str) {
         let mut comms = self.comms.lock().unwrap();
-        if self.ide.is_none() {
+        if self.ide().is_none() {
             let mut pending = self.pending_closes.lock().unwrap();
             pending.extend(comms.drain());
         }
@@ -138,7 +146,7 @@ impl PlotRelay {
         if msg.msg_type() == "comm_msg"
             && let Some(id) = msg.parent_id().and_then(|p| self.pending_rpc.lock().unwrap().remove(p))
         {
-            if let Some(ide) = &self.ide {
+            if let Some(ide) = self.ide() {
                 ide.send(json!({
                     "type": "comm_rpc_reply",
                     "id": id,
@@ -152,7 +160,7 @@ impl PlotRelay {
             // Environment explorer: `refresh` (full list) and `update` (diff)
             // after each execution, for the global env or the debug frame.
             "comm_msg" if self.variables_comm.lock().unwrap().as_deref() == Some(comm_id) => {
-                if let Some(ide) = &self.ide {
+                if let Some(ide) = self.ide() {
                     ide.send(json!({
                         "type": "variables_event",
                         "method": c["data"]["method"],
@@ -170,7 +178,7 @@ impl PlotRelay {
             "comm_msg" if self.comms.lock().unwrap().contains(comm_id) => {
                 let data = &c["data"];
                 let request = msg.parent_id().and_then(|p| self.pending.lock().unwrap().remove(p));
-                if let (Some(id), Some(ide)) = (request, &self.ide) {
+                if let (Some(id), Some(ide)) = (request, self.ide()) {
                     ide.send(json!({
                         "type": "plot_render_reply",
                         "id": id,
@@ -185,7 +193,7 @@ impl PlotRelay {
                 }
             },
             "comm_close" if self.comms.lock().unwrap().remove(comm_id) => {
-                if let Some(ide) = &self.ide {
+                if let Some(ide) = self.ide() {
                     ide.send(json!({ "type": "plot_close", "comm_id": comm_id }));
                 }
                 PlotEvent::Handled
@@ -194,7 +202,7 @@ impl PlotRelay {
             // it with `comm_rpc`; ark sends `schema_update` / `data_update`
             // when the variable changes and closes the comm when it's gone.
             "comm_open" if c["target_name"] == DATA_EXPLORER_COMM_TARGET => {
-                let Some(ide) = &self.ide else {
+                let Some(ide) = self.ide() else {
                     // Nobody can see this table; ark would keep it and
                     // recompute it after every execution.
                     self.pending_closes.lock().unwrap().push(comm_id.to_string());
@@ -210,7 +218,7 @@ impl PlotRelay {
                 PlotEvent::Handled
             },
             "comm_msg" if self.data_comms.lock().unwrap().contains(comm_id) => {
-                if let Some(ide) = &self.ide {
+                if let Some(ide) = self.ide() {
                     ide.send(json!({
                         "type": "comm_event",
                         "comm_id": comm_id,
@@ -221,7 +229,7 @@ impl PlotRelay {
                 PlotEvent::Handled
             },
             "comm_close" if self.data_comms.lock().unwrap().remove(comm_id) => {
-                if let Some(ide) = &self.ide {
+                if let Some(ide) = self.ide() {
                     ide.send(json!({ "type": "comm_closed", "comm_id": comm_id }));
                 }
                 PlotEvent::Handled
@@ -238,7 +246,7 @@ impl PlotRelay {
         // Sent after every execution: the IDE refreshes session state on it.
         // Left to the REPL too, which tracks the prompt.
         if data["method"] == "prompt_state" {
-            if let Some(ide) = &self.ide {
+            if let Some(ide) = self.ide() {
                 ide.send(json!({ "type": "prompt_state", "params": params }));
             }
             return PlotEvent::None;
@@ -252,7 +260,7 @@ impl PlotRelay {
         let Some(target) = target.as_str() else {
             return PlotEvent::Handled;
         };
-        match &self.ide {
+        match self.ide() {
             Some(ide) => {
                 ide.send(json!({ "type": data["method"], "params": params }));
                 PlotEvent::Handled
@@ -269,7 +277,7 @@ impl PlotRelay {
     fn handle_help(&self, msg: &Message) -> PlotEvent {
         let data = &msg.content["data"];
         let request = msg.parent_id().and_then(|p| self.pending_help.lock().unwrap().remove(p));
-        if let (Some(id), Some(ide)) = (request, &self.ide) {
+        if let (Some(id), Some(ide)) = (request, self.ide()) {
             let found = data["result"].as_bool().unwrap_or(false);
             let mut reply = json!({ "type": "help_topic_reply", "id": id, "found": found });
             if !data["error"].is_null() {
@@ -282,7 +290,7 @@ impl PlotRelay {
             return PlotEvent::Handled;
         }
         let params = &data["params"];
-        match (&self.ide, params["content"].as_str()) {
+        match (self.ide(), params["content"].as_str()) {
             (Some(ide), _) => {
                 ide.send(json!({ "type": "show_help", "params": params }));
                 PlotEvent::Handled
@@ -297,7 +305,7 @@ impl PlotRelay {
 
     fn announce(&self, kind: &str, comm_id: &str, pre_render: &Value) -> PlotEvent {
         let pre_render = &normalized(pre_render);
-        match &self.ide {
+        match self.ide() {
             Some(ide) => {
                 ide.send(json!({ "type": kind, "comm_id": comm_id, "pre_render": pre_render }));
                 PlotEvent::Handled
@@ -315,7 +323,14 @@ impl PlotRelay {
         for comm_id in closes {
             let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
         }
-        let Some(ide) = &self.ide else { return };
+        let Some(ide) = self.ide() else {
+            // The IDE is gone: its data explorers can't be seen any more.
+            if self.ide.is_some() {
+                let mut pending = self.pending_closes.lock().unwrap();
+                pending.extend(self.data_comms.lock().unwrap().drain());
+            }
+            return;
+        };
         for req in ide.take_plot_requests() {
             let comm_id = req["comm_id"].as_str().unwrap_or_default();
             match req["type"].as_str() {
@@ -591,6 +606,38 @@ mod tests {
         relay.track_plot("b");
         assert_eq!(*relay.pending_closes.lock().unwrap(), ["a"]);
         assert_eq!(relay.console_comms(), ["b"]);
+    }
+
+    /// An IDE that accepts the console's hello and then hangs up.
+    fn dropped_ide() -> Arc<Ide> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || drop(listener.accept()));
+        let ide = Ide::connect(port, "token", Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+        for _ in 0..500 {
+            if ide.is_closed() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ide.is_closed());
+        ide
+    }
+
+    #[test]
+    fn falls_back_to_standalone_when_the_ide_drops() {
+        let relay = PlotRelay::new(Some(dropped_ide()));
+        assert!(!relay.hosted());
+        // A plot is drawn inline, not sent to the dead socket.
+        let pre = json!({ "data": "QQ==", "mime_type": "image/png" });
+        assert!(matches!(relay.announce("plot_open", "a", &pre), PlotEvent::Image(_)));
+        // Only the latest plot stays open, as standalone.
+        relay.track_plot("a");
+        relay.track_plot("b");
+        assert_eq!(*relay.pending_closes.lock().unwrap(), ["a"]);
+        // Interactive output goes to the system opener.
+        let ui = json!({ "method": "show_url", "params": { "url": "http://localhost:1" } });
+        assert!(matches!(relay.handle_ui(&ui), PlotEvent::Open { .. }));
     }
 
     fn detect(vars: &[(&str, &str)]) -> Option<ImageProtocol> {
