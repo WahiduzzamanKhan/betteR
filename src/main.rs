@@ -153,6 +153,10 @@ fn main() {
     }
     match run() {
         Ok(code) => std::process::exit(code),
+        Err(err) if err.is::<repl::StartupInterrupted>() => {
+            eprintln!("better: {err}");
+            std::process::exit(repl::INTERRUPTED_EXIT_CODE);
+        },
         Err(err) => {
             eprintln!("better: {err:#}");
             std::process::exit(1);
@@ -199,7 +203,8 @@ fn run() -> Result<i32> {
     settings.print_warnings();
 
     // Ctrl-C outside of line editing (i.e. while R is busy) interrupts the
-    // kernel rather than killing the console.
+    // kernel rather than killing the console. While the console starts, it
+    // gives up (`StartupInterrupted`).
     let interrupted = Arc::new(AtomicBool::new(false));
     {
         let flag = interrupted.clone();

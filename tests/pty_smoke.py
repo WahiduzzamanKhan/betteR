@@ -774,6 +774,98 @@ crashed = t.expect("R session ended abnormally", timeout=30) if not WINDOWS else
 status = t.p.wait()
 check("the console exits 1 when R crashes", crashed and status == 1, (status, ANSI.sub("", t.raw + t.buf)))
 
+# Startup (#11). Ark answers `kernel_info` before it runs the profiles, and
+# everything else the console asks waits behind them. A slow `.Rprofile` (a
+# renv restore) is waited for, with a note, and Ctrl-C gives up.
+def slow_profile(seconds, marker):
+    """A project whose `.Rprofile` prints `marker`, records R's pid, then sleeps."""
+    project = tempfile.mkdtemp()
+    pid_file = os.path.join(project, "r.pid")
+    with open(os.path.join(project, ".Rprofile"), "w") as f:
+        f.write(f"writeLines(as.character(Sys.getpid()), {json.dumps(pid_file)})\n"
+                f'cat("{marker}\\n")\nSys.sleep({seconds})\ncat("{marker} done\\n")\n')
+    return project, pid_file
+
+
+def process_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+project, pid_file = slow_profile(120, "slow profile")
+t = Term(cwd=project)
+ok = t.expect("slow profile", "waiting for R to start", timeout=60)
+start = time.time()
+t.send("\x03")
+gave_up = t.expect("interrupted during startup", timeout=20)
+status = t.p.wait(timeout=30)
+out = ANSI.sub("", t.raw)
+INTERRUPTED = 0xC000013A if WINDOWS else 130
+check("Ctrl-C during a slow .Rprofile gives up, exit 130",
+      ok and gave_up and status == INTERRUPTED and "slow profile done" not in out
+      and time.time() - start < 20, (status, out[-400:]))
+if not WINDOWS:
+    r_pid = int(open(pid_file).read().strip())
+    deadline = time.time() + 10
+    while process_alive(r_pid) and time.time() < deadline:
+        time.sleep(0.2)
+    check("Ctrl-C during startup ends the R session", not process_alive(r_pid), r_pid)
+
+# Hosted (`--connection-file --ide`, as the VS Code extension runs it), with
+# a profile slower than the comms' old 30 s of timeouts put together.
+project, _ = slow_profile(40, "slow hosted profile")
+session = tempfile.mkdtemp(prefix="better-smoke-")
+conn = os.path.join(session, "kernel.json")
+with open(conn, "w") as f:
+    json.dump({**{p: free_port() for p in ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")},
+               "ip": "127.0.0.1", "key": "smoke", "transport": "tcp", "signature_scheme": "hmac-sha256"}, f)
+kernel = subprocess.Popen([BIN, "--kernel", "--connection_file", conn, "--log", os.path.join(session, "ark.log")],
+                          cwd=project, env=isolated_env())
+with socket.socket() as server:
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    server.settimeout(60)
+    t = Term(["--connection-file", conn, "--ide", str(server.getsockname()[1])], env={"BETTER_IDE_TOKEN": token})
+    ide_msgs = []
+    try:
+        ide, _ = server.accept()
+        ide_lines = ide.makefile("r", encoding="utf-8")
+
+        def read_ide():
+            try:
+                for line in ide_lines:
+                    ide_msgs.append(json.loads(line))
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=read_ide, daemon=True).start()
+    except OSError:
+        ide = None
+    waited = t.expect("waiting for R", timeout=30)
+    ok = t.expect("Ctrl-D quits", "slow hosted profile", "slow hosted profile done", READY, TOP, timeout=90)
+    out = ANSI.sub("", t.raw)
+    check("hosted console waits for a 40 s .Rprofile, with a note",
+          waited and ok and "ark_dap" not in out and "unavailable" not in out, out[-600:])
+    check("hosted console shows that .Rprofile's output once", out.count("slow hosted profile\n") == 1
+          and out.count("slow hosted profile done") == 1, out[-600:])
+    check("hosted console reports the debugger's port after a slow .Rprofile",
+          any(m.get("type") == "dap_port" for m in ide_msgs), [m.get("type") for m in ide_msgs])
+    if ide:
+        t.raw = ""
+        ide.sendall((json.dumps({"type": "execute", "code": 'cat("after the slow profile\\n")'}) + "\n").encode())
+        ok = t.expect(r"after the slow profile\r?\n", READY, TOP)
+    check("hosted console runs IDE code after a slow .Rprofile", ide is not None and ok, ANSI.sub("", t.raw)[-300:])
+    t.quit()
+    if ide:
+        ide.close()
+kernel.kill()
+kernel.wait()
+
 r = subprocess.run([BIN, "--print-config", "--set", "completion.popup=tab"], capture_output=True, text=True,
                    env=isolated_env({"BETTER_SHIFT_ENTER": "1"}), timeout=30)
 check("deprecated BETTER_SHIFT_ENTER still works, with a warning",
