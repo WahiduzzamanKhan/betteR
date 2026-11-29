@@ -1,0 +1,6 @@
+  2026-11-27T10:00:00.000001Z  INFO  starting
+    at /x/crates/ark/src/start.rs:10
+
+  2026-11-27T10:00:00.000002Z ERROR  first problem
+  2026-11-27T10:00:00.000003Z ERROR  Can't connect
+  2026-11-27T10:00:00.000004Z  INFO  bye
