@@ -650,6 +650,19 @@ with socket.socket() as server:
         t.row = None
         check("IDE code that prints nothing stays echoed above the next prompt",
               ok and rows == {"2"}, (rows, t.raw[-300:]))
+        # Ctrl-C during an IDE job drops the rest of a queued Run Selection (#18),
+        # including `execute` requests that arrive while the job runs.
+        t.raw = ""
+        for code in ("Sys.sleep(60)", 'cat("queued-one\\n")', 'cat("queued-two\\n")'):
+            ide.sendall((json.dumps({"type": "execute", "code": code}) + "\n").encode())
+        t.expect(r"Sys\S*\.sleep", timeout=30)
+        time.sleep(1)
+        t.send("\x03")
+        ok = t.expect(r"queued command", READY, TOP, timeout=30)
+        t.idle(1)
+        out = ANSI.sub("", t.raw)
+        check("Ctrl-C during an IDE job discards the queued commands",
+              ok and "discarded" in out and "queued-one" not in out.replace('cat("queued-one', "") and "queued-two" not in out.replace('cat("queued-two', ""), out[-400:])
     t.quit()
     if ide:
         ide.close()

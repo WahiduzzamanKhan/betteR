@@ -792,8 +792,10 @@ impl Repl {
                 if job.remember {
                     self.remember(&job.code);
                 }
-                if let Outcome::KernelGone = self.execute_all(&job.code, job.location.as_ref(), true)? {
-                    break;
+                match self.execute_all(&job.code, job.location.as_ref(), true)? {
+                    Outcome::KernelGone => break,
+                    Outcome::Done { interrupted: true, .. } => self.discard_queue()?,
+                    _ => {},
                 }
                 continue;
             }
@@ -824,6 +826,22 @@ impl Repl {
                 Signal::CtrlD => break,
                 _ => continue,
             }
+        }
+        Ok(())
+    }
+
+    /// After Ctrl-C stopped a queued job, drops the rest: what is queued and
+    /// the IDE `execute` requests that arrived while it ran. They were meant
+    /// to run after it and would fail without its results.
+    fn discard_queue(&mut self) -> Result<()> {
+        self.pump()?;
+        let n = self.queue.len();
+        self.queue.clear();
+        if n > 0 {
+            self.finish_line();
+            let noun = if n == 1 { "command" } else { "commands" };
+            self.write(&format!("[{n} queued {noun} discarded]"), Some(Color::DarkGray.normal()));
+            self.finish_line();
         }
         Ok(())
     }
