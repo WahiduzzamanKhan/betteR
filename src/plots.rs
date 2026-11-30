@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
@@ -74,6 +75,11 @@ pub struct PlotRelay {
     /// Standalone: comms to close, which the thread that owns the client
     /// sends from [`PlotRelay::send_requests`].
     pending_closes: Mutex<Vec<String>>,
+    /// Standalone with an inline image protocol: size new plots from the
+    /// terminal's pixel size (see [`PlotRelay::sync_terminal_size`]).
+    terminal_sized: AtomicBool,
+    /// The terminal size last sent to ark as the render size.
+    sent_pixels: Mutex<Option<(u32, u32)>>,
 }
 
 impl PlotRelay {
@@ -89,6 +95,53 @@ impl PlotRelay {
             pending_rpc: Mutex::new(HashMap::new()),
             data_comms: Mutex::new(HashSet::new()),
             pending_closes: Mutex::new(Vec::new()),
+            terminal_sized: AtomicBool::new(false),
+            sent_pixels: Mutex::new(None),
+        }
+    }
+
+    /// Turns on sizing of new plots from the terminal's pixel size.
+    pub fn size_plots_to_terminal(&self) {
+        self.terminal_sized.store(true, Ordering::SeqCst);
+    }
+
+    /// Standalone with inline plots: tells ark to render new plots to fit the
+    /// terminal, whenever its pixel size changed. The size comes from the
+    /// tty's window size (TIOCGWINSZ), a plain ioctl rather than a CSI 14t/16t
+    /// query: there is no reply to wait for or to leak into the input, so it
+    /// can't delay the prompt, and a terminal that doesn't report pixels
+    /// (zero; ConPTY, some multiplexers) leaves ark at its default size.
+    /// Hosted, the IDE's own plot settings apply and this does nothing.
+    pub fn sync_terminal_size(&self, client: &KernelClient) {
+        if !self.terminal_sized.load(Ordering::SeqCst) || self.hosted() {
+            return;
+        }
+        let Some(pixels) = terminal_pixels() else { return };
+        let Some(ui) = self.ui_comm.lock().unwrap().clone() else { return };
+        let mut sent = self.sent_pixels.lock().unwrap();
+        if *sent == Some(pixels) {
+            return;
+        }
+        let (width, height) = plot_size(pixels);
+        let result = client.send(
+            Channel::Shell,
+            "comm_msg",
+            json!({
+                "comm_id": ui,
+                "data": {
+                    "jsonrpc": "2.0",
+                    "method": "did_change_plots_render_settings",
+                    "params": { "settings": {
+                        "size": { "width": width, "height": height },
+                        "pixel_ratio": 1.0,
+                        "format": "png",
+                    } },
+                },
+            }),
+        );
+        // A failed send is tried again at the next call.
+        if result.is_ok() {
+            *sent = Some(pixels);
         }
     }
 
@@ -346,6 +399,7 @@ impl PlotRelay {
         for comm_id in closes {
             let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
         }
+        self.sync_terminal_size(client);
         let Some(ide) = self.ide() else {
             // The IDE is gone: its data explorers can't be seen any more.
             if self.ide.is_some() {
@@ -484,6 +538,19 @@ impl PlotRelay {
     }
 }
 
+/// The terminal's size in pixels, if it reports one.
+fn terminal_pixels() -> Option<(u32, u32)> {
+    let size = crossterm::terminal::window_size().ok()?;
+    let (w, h) = (u32::from(size.width), u32::from(size.height));
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// The plot size for a terminal of `pixels`: its full width, half its height.
+/// Clamped so a tiny or huge window gives a sane image.
+fn plot_size((width, height): (u32, u32)) -> (u32, u32) {
+    (width.clamp(200, 3000), (height / 2).clamp(150, 2000))
+}
+
 /// Terminal inline-image protocols.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ImageProtocol {
@@ -602,6 +669,13 @@ fn sixel(png_base64: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plot_size_fits_the_terminal_within_bounds() {
+        assert_eq!(plot_size((1200, 800)), (1200, 400));
+        assert_eq!(plot_size((50, 40)), (200, 150));
+        assert_eq!(plot_size((9000, 9000)), (3000, 2000));
+    }
 
     #[test]
     fn base64_is_padded() {
