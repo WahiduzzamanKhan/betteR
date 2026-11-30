@@ -261,12 +261,6 @@ fn word_start(text: &str, pos: usize) -> usize {
         .map_or(pos, |(i, _)| i)
 }
 
-/// [`ranked_suggestions`] without the items they came from.
-#[cfg(test)]
-pub fn to_suggestions(text: &str, pos: usize, items: &[Value]) -> Vec<Suggestion> {
-    ranked_suggestions(text, pos, items).into_iter().map(|(s, _)| s).collect()
-}
-
 /// Converts LSP completion items into reedline suggestions, each with the item
 /// it came from: resolves the span to replace, filters by the typed prefix
 /// (LSP leaves filtering to clients), and orders by the server's `sortText`.
@@ -425,9 +419,8 @@ const EXPLICIT_TIMEOUT: Duration = Duration::from_secs(3);
 /// The server's answer for one word, narrowed locally as the word grows, until
 /// code runs.
 struct Cached {
-    /// The text before the word and after the cursor: the word's context.
+    /// The text before the word: the word's context.
     before: String,
-    after: String,
     prefix: String,
     items: Vec<Value>,
     /// The [`Generation`] it was asked in.
@@ -506,7 +499,6 @@ impl Completer for LspCompleter {
     fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         let start = word_start(line, pos);
         let before = &line[..start];
-        let after = &line[pos..];
         let prefix = &line[start..pos];
         let opening = self.menu_openings.load(Ordering::SeqCst);
         if self.tab_pressed.swap(false, Ordering::SeqCst) {
@@ -529,7 +521,7 @@ impl Completer for LspCompleter {
             }
         }
         self.waiting = None;
-        let result = self.lookup(line, pos, before, after, prefix, explicit);
+        let result = self.lookup(line, pos, before, prefix, explicit);
         if !result.suggestions().is_empty() {
             self.shown_in = Some(opening);
         }
@@ -552,10 +544,10 @@ impl Completer for LspCompleter {
 
 impl LspCompleter {
     /// The suggestions for the word before `pos`, from the cache or ark.
-    fn lookup(&mut self, line: &str, pos: usize, before: &str, after: &str, prefix: &str, explicit: bool) -> CompletionResult {
+    fn lookup(&mut self, line: &str, pos: usize, before: &str, prefix: &str, explicit: bool) -> CompletionResult {
         let generation = self.generation.current();
         let reusable = self.cache.as_ref().is_some_and(|c| {
-            c.generation == generation && c.before == before && c.after == after && prefix.starts_with(c.prefix.as_str())
+            c.generation == generation && c.before == before && prefix.starts_with(c.prefix.as_str())
         });
         if !reusable {
             self.cache = None;
@@ -579,7 +571,6 @@ impl LspCompleter {
             if !incomplete {
                 self.cache = Some(Cached {
                     before: before.to_string(),
-                    after: after.to_string(),
                     prefix: prefix.to_string(),
                     items,
                     generation,
@@ -617,6 +608,11 @@ pub fn kind_label(item: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`ranked_suggestions`] without the items they came from.
+    fn to_suggestions(text: &str, pos: usize, items: &[Value]) -> Vec<Suggestion> {
+        ranked_suggestions(text, pos, items).into_iter().map(|(s, _)| s).collect()
+    }
 
     #[test]
     fn positions_roundtrip_with_utf16() {

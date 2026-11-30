@@ -55,8 +55,6 @@ pub struct CodeContext {
 pub struct Call {
     /// Byte offset of the call's `(`.
     pub open: usize,
-    /// The called function, e.g. `mean` or `stats::sd`.
-    pub function: String,
     /// Which argument the cursor is in (0-based, by commas).
     pub arg_index: usize,
     /// The name given to the current argument (`na.rm = ...`), if any.
@@ -124,7 +122,7 @@ pub fn code_context(text: &str, pos: usize) -> CodeContext {
                     .filter(|(_, rest)| !rest.starts_with('='))
                     .map(|(name, _)| name.trim().to_string())
                     .filter(|name| !name.is_empty() && name.chars().all(is_ident));
-                Call { open, function, arg_index, arg_name }
+                Call { open, arg_index, arg_name }
             })
         },
         _ => None,
@@ -830,14 +828,15 @@ mod tests {
     fn finds_the_call_and_argument_around_the_cursor() {
         let text = "x <- mean(y, na.rm = ";
         let call = code_context(text, text.len()).call.unwrap();
-        assert_eq!((call.function.as_str(), call.arg_index, call.arg_name.as_deref()), ("mean", 1, Some("na.rm")));
+        assert_eq!((call.arg_index, call.arg_name.as_deref()), (1, Some("na.rm")));
         assert_eq!(call.open, 9);
 
         let text = "stats::sd(c(1, 2), ";
         let call = code_context(text, text.len()).call.unwrap();
-        assert_eq!((call.function.as_str(), call.arg_index), ("stats::sd", 1));
-        // Inside the inner call, it's `c`'s second argument.
-        assert_eq!(code_context(text, 15).call.unwrap().function, "c");
+        assert_eq!((call.open, call.arg_index), (9, 1));
+        // Inside the inner call (`c(`), it's the first argument.
+        let inner = code_context(text, 15).call.unwrap();
+        assert_eq!((inner.open, inner.arg_index), (11, 1));
     }
 
     #[test]
