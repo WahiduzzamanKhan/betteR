@@ -104,7 +104,7 @@ To uninstall, delete `better` from `~/.cargo/bin` (`better.exe` from `%USERPROFI
 
 ## Build from source
 
-Building takes a few minutes the first time and gives the same binary as the releases.
+Building takes a few minutes the first time and gives the same program as the releases. The releases are built with extra optimisation (thin LTO) in older-Linux containers, so the binary isn't byte-for-byte identical.
 
 ### Requirements for building
 
@@ -163,7 +163,7 @@ Start the console:
 better
 ```
 
-It starts a new R session in the current directory. Quit with **Ctrl-D** or `q()`.
+It starts a new R session in the current directory. Quit with **Ctrl-D** or `q()`. If you attached to a running session instead (see [Command-line options](#command-line-options)), Ctrl-D detaches and leaves the session running, while `q()` ends it for every client.
 
 ### Keys
 
@@ -171,6 +171,7 @@ It starts a new R session in the current directory. Quit with **Ctrl-D** or `q()
 |---|---|
 | **Tab** | Take the highlighted suggestion, or show suggestions when none are showing |
 | **↑** / **↓** (suggestions showing) | Move through the suggestions |
+| **Shift-Tab** | Move to the previous suggestion |
 | **Esc** | Close the suggestions |
 | **Enter** | Run the input as typed (even with suggestions showing), or start a new line if it isn't complete yet |
 | **Shift-Enter** | Insert a newline without running. In terminals that send Shift-Enter the same as Enter, it's **Alt-Enter** (**Option-Enter** on a Mac) instead. The startup banner names the key, and [`editing.newline`](#settings) changes it; the other keys run the line like Enter |
@@ -223,11 +224,11 @@ Settings are read when the console starts, so restart it after a change. A setti
 
 | Setting | Values | Default | What it does |
 |---|---|---|---|
-| `startup.r_home` | path | `""` | The R installation to use. Empty: `$R_HOME`, else `R RHOME` (the `R` on your `PATH`). |
+| `startup.r_home` | path | `""` | The R installation to use. `$R_HOME`, when set, overrides it. Empty: `$R_HOME`, else `R RHOME` (the `R` on your `PATH`). |
 | `startup.ark` | path | `""` | A separate ark binary (like `--ark`). Empty: the built-in kernel. Not used in VS Code, where the extension's `betteR.arkPath` decides. |
 | `startup.banner` | `true`, `false` | `true` | The R version, ark and key-hint lines at startup. |
 | `startup.inline_plots` | `"auto"`, `"iterm"`, `"kitty"`, `"sixel"`, `"none"` | `"auto"` | How plots are drawn in the terminal. `auto` detects the terminal; `iterm` also works for VS Code's terminal with `terminal.integrated.enableImages` on, `sixel` for other Sixel terminals (foot, xterm), and `none` turns images off (use it if an older Windows Terminal prints garbage instead of plots). |
-| `completion.lsp` | `true`, `false` | `true` | Completion from ark's language server (like `--no-lsp` when `false`). |
+| `completion.lsp` | `true`, `false` | `true` | Completion and function signatures (the help box under the line) from ark's language server (like `--no-lsp` when `false`). For a quieter pop-up only, set `completion.popup = "tab"` instead. |
 | `completion.popup` | `"typing"`, `"tab"` | `"typing"` | Show suggestions as you type, or only when Tab is pressed. |
 | `completion.min_chars` | 0–10 | `3` | With `popup = "typing"`: how many characters of a name must be typed before suggestions show. Right after `$`, `@` or `::` they always show. |
 | `completion.delay_ms` | 0–2000 | `0` | With `popup = "typing"`: how long typing must pause, in milliseconds, before suggestions show. Each key restarts the wait; once the suggestions show, they follow your typing at once. Tab doesn't wait. |
@@ -244,6 +245,8 @@ Settings are read when the console starts, so restart it after a change. A setti
 
 ### Command-line options
 
+The block below is abridged and reworded; `better --help` prints the exact text.
+
 ```text
 better [OPTIONS]
 
@@ -251,7 +254,7 @@ better [OPTIONS]
       --log <PATH>              Keep the log of the session this console starts (not with -f)
       --no-lsp                  Turn off completion
       --set <KEY=VALUE>         Change a setting for this run, e.g. --set completion.accept=enter (repeatable)
-      --config <PATH>           Read settings from this file instead
+      --config <PATH>           Read settings from this file instead (default: $BETTER_CONFIG, else $XDG_CONFIG_HOME/better or ~/.config/better/config.toml; %APPDATA%\better on Windows)
       --print-config            Show the settings in use and where each comes from
       --reset-config            Reset the config file to the defaults (keeps a .bak; --yes: don't ask)
       --ark <PATH>              Use a separate ark build instead of the built-in one
@@ -259,7 +262,7 @@ better [OPTIONS]
   -V, --version                 Show the version
 ```
 
-`--kernel`, `--lsp-stdio`, `--ide <PORT>` and `--shutdown` are used internally by the VS Code extension. `--shutdown -f <connection file>` ends that kernel's session the way `q()` would: R runs `.Last` and removes its temporary directory. `--ide` connects to it on `127.0.0.1:<PORT>` and needs the extension's token in the `BETTER_IDE_TOKEN` environment variable.
+`--kernel` (it must be the first argument), `--lsp-stdio`, `--ide <PORT>` and `--shutdown` are used internally by the VS Code extension. `--shutdown -f <connection file>` ends that kernel's session the way `q()` would: R runs `.Last` and removes its temporary directory. `--ide` connects to it on `127.0.0.1:<PORT>` and needs the extension's token in the `BETTER_IDE_TOKEN` environment variable.
 
 **Running scripts:** if input is piped in, `better` runs it and exits. It stops at the first error and exits with code 1. `q(status = N)` exits with code N, and a script interrupted with Ctrl-C exits with 130:
 
@@ -268,7 +271,7 @@ echo 'summary(mtcars)' | better
 better < analysis.R
 ```
 
-**Attaching to a session:** `better -f kernel.json` connects to an R session that is already running, for example one started by the VS Code extension. Both clients see the same variables. Quitting the console leaves that session running.
+**Attaching to a session:** `better -f kernel.json` connects to an R session that is already running, for example one started by the VS Code extension. Both clients see the same variables. Ctrl-D detaches and leaves that session running; `q()` ends it for every client.
 
 ### Environment variables
 
@@ -276,7 +279,7 @@ better < analysis.R
 |---|---|
 | `BETTER_HISTORY` | History file (default: `~/Library/Application Support/better/history.txt` on macOS, `$XDG_DATA_HOME/better/history.txt` on Linux (default `~/.local/share/better`), `%APPDATA%\better\history.txt` on Windows) |
 | `BROWSER` | Program used to open help pages, htmlwidgets and apps. A `:`-separated list is tried in order, `%s` stands for the URL, and the browser is started in the background |
-| `BETTER_STANDARD_DLL_SEARCH` | Windows only: `1` loads R's libraries with the standard DLL search order (which includes `PATH`), as conda's R needs |
+| `BETTER_STANDARD_DLL_SEARCH` | Windows only: `1` loads R's libraries with the standard DLL search order (which includes `PATH`), as conda's R needs. Applies to the built-in kernel only, not to `--ark` / `startup.ark` |
 | `R_HOME` | Which R installation to use (default: the `R` on your `PATH`). Overrides `startup.r_home` in `config.toml` |
 | `BETTER_CONFIG` | The config file to read (see [Settings](#settings)) |
 | `BETTER_IDE_TOKEN` | Internal: the token `--ide` proves itself with, set by the VS Code extension |
