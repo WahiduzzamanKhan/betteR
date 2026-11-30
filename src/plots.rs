@@ -6,10 +6,11 @@
 //! The same relay carries the IDE's other comm traffic: help, interactive
 //! output, the variables comm (environment explorer) and generic comm RPCs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use base64::Engine;
@@ -80,6 +81,9 @@ pub struct PlotRelay {
     terminal_sized: AtomicBool,
     /// The terminal size last sent to ark as the render size.
     sent_pixels: Mutex<Option<(u32, u32)>>,
+    /// IDE requests not yet sent to ark, with when they were taken from the
+    /// channel (see [`PlotRelay::expire_requests`]).
+    waiting: Mutex<VecDeque<(Instant, Value)>>,
 }
 
 impl PlotRelay {
@@ -97,6 +101,7 @@ impl PlotRelay {
             pending_closes: Mutex::new(Vec::new()),
             terminal_sized: AtomicBool::new(false),
             sent_pixels: Mutex::new(None),
+            waiting: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -393,6 +398,25 @@ impl PlotRelay {
         }
     }
 
+    /// Takes the IDE's new requests, and drops the ones whose `timeout_ms` is
+    /// up before they could be sent to ark (R was busy), answering each with
+    /// an error. The IDE has reported those as failed, so they must never run
+    /// later: a Clear confirmed during a long model fit would wipe its result.
+    /// Needs no kernel client, so the idle pump calls it while R is busy too.
+    pub fn expire_requests(&self) {
+        let Some(ide) = self.ide() else { return };
+        let now = Instant::now();
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.extend(ide.take_plot_requests().into_iter().map(|req| (now, req)));
+        waiting.retain(|(taken, req)| {
+            let expired = expires_after(req).is_some_and(|timeout| now.duration_since(*taken) >= timeout);
+            if expired && let Some(reply) = expired_reply(req) {
+                ide.send(reply);
+            }
+            !expired
+        });
+    }
+
     /// Sends the IDE's queued plot requests (render, size hints, close) to the kernel.
     pub fn send_requests(&self, client: &KernelClient) {
         let closes = std::mem::take(&mut *self.pending_closes.lock().unwrap());
@@ -408,7 +432,9 @@ impl PlotRelay {
             }
             return;
         };
-        for req in ide.take_plot_requests() {
+        self.expire_requests();
+        let requests: Vec<Value> = self.waiting.lock().unwrap().drain(..).map(|(_, req)| req).collect();
+        for req in requests {
             let comm_id = req["comm_id"].as_str().unwrap_or_default();
             match req["type"].as_str() {
                 Some("plot_render") if !self.comms.lock().unwrap().contains(comm_id) => {
@@ -539,6 +565,41 @@ impl PlotRelay {
 }
 
 /// The terminal's size in pixels, if it reports one.
+/// How long an IDE request may wait to be sent to ark: its `timeout_ms`
+/// (what was left of the IDE's own timeout when it sent it). A request
+/// without one (from an older extension, or a hint like `plot_settings`) never expires.
+fn expires_after(req: &Value) -> Option<Duration> {
+    req["timeout_ms"].as_u64().map(Duration::from_millis)
+}
+
+/// The answer to a request dropped by [`PlotRelay::expire_requests`]: the
+/// request's usual reply, carrying an error that says it was not run.
+fn expired_reply(req: &Value) -> Option<Value> {
+    let id = &req["id"];
+    match req["type"].as_str()? {
+        "comm_rpc" => {
+            let method = req["method"].as_str().unwrap_or("request");
+            Some(json!({
+                "type": "comm_rpc_reply",
+                "id": id,
+                "error": { "message": format!("R stayed busy, so `{method}` was not run") },
+            }))
+        },
+        "plot_render" => Some(json!({
+            "type": "plot_render_reply",
+            "id": id,
+            "error": { "message": "R stayed busy, so the plot was not rendered" },
+        })),
+        "help_topic" => Some(json!({
+            "type": "help_topic_reply",
+            "id": id,
+            "found": false,
+            "error": { "message": "R stayed busy, so help was not looked up" },
+        })),
+        _ => None,
+    }
+}
+
 fn terminal_pixels() -> Option<(u32, u32)> {
     let size = crossterm::terminal::window_size().ok()?;
     let (w, h) = (u32::from(size.width), u32::from(size.height));
@@ -848,5 +909,32 @@ mod tests {
     #[test]
     fn sixel_rejects_garbage() {
         assert!(inline_image(ImageProtocol::Sixel, "QUJD").is_err());
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+
+    #[test]
+    fn only_requests_with_a_timeout_expire() {
+        assert_eq!(expires_after(&json!({ "type": "comm_rpc", "timeout_ms": 1500 })), Some(Duration::from_millis(1500)));
+        assert_eq!(expires_after(&json!({ "type": "comm_rpc" })), None);
+        assert_eq!(expires_after(&json!({ "type": "plot_settings" })), None);
+    }
+
+    #[test]
+    fn an_expired_request_is_answered_with_an_error() {
+        let reply = expired_reply(&json!({ "type": "comm_rpc", "id": 7, "method": "clear", "timeout_ms": 1 })).unwrap();
+        assert_eq!(reply["type"], "comm_rpc_reply");
+        assert_eq!(reply["id"], 7);
+        assert!(reply["error"]["message"].as_str().unwrap().contains("`clear` was not run"));
+        let reply = expired_reply(&json!({ "type": "plot_render", "id": 8 })).unwrap();
+        assert_eq!((reply["type"].as_str(), reply["id"].as_u64()), (Some("plot_render_reply"), Some(8)));
+        assert!(reply["error"].is_object());
+        let reply = expired_reply(&json!({ "type": "help_topic", "id": 9 })).unwrap();
+        assert_eq!((reply["type"].as_str(), reply["found"].as_bool()), (Some("help_topic_reply"), Some(false)));
+        assert!(reply["error"].is_object());
+        assert_eq!(expired_reply(&json!({ "type": "plot_close", "comm_id": "a" })), None);
     }
 }
