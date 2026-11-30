@@ -22,13 +22,13 @@ use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 
 use crate::jupyter::{Channel, ConnectionInfo, KernelClient};
-use crate::repl::{Origin, Repl};
+use crate::repl::{Mode, Origin, Repl};
 
 const USAGE: &str = "\
 better — modern R console backed by ark
@@ -134,20 +134,13 @@ fn parse_args(args_os: impl Iterator<Item = std::ffi::OsString>) -> Result<Optio
 /// Windows, Node's `kill()` always kills outright). Returns once ark has
 /// accepted; the kernel process exits shortly after.
 fn request_shutdown(client: &KernelClient, timeout: Duration) -> Result<()> {
-    let id = client.send(Channel::Control, "shutdown_request", json!({ "restart": false }))?;
-    let deadline = Instant::now() + timeout;
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        let Some((_, msg)) = client.poll(&[Channel::Control], left)? else {
-            continue;
-        };
-        if msg.msg_type() == "shutdown_reply" && msg.parent_id() == Some(id.as_str()) {
-            if msg.content["status"] != "ok" {
-                bail!("the kernel refused to shut down: {}", msg.content);
-            }
-            return Ok(());
-        }
+    let reply = client
+        .request(Channel::Control, "shutdown_request", json!({ "restart": false }), timeout)
+        .with_context(|| format!("the kernel didn't answer the shutdown request within {timeout:?}"))?;
+    if reply.content["status"] != "ok" {
+        bail!("the kernel refused to shut down: {}", reply.content);
     }
-    bail!("the kernel didn't answer the shutdown request within {timeout:?}")
+    Ok(())
 }
 
 fn main() {
@@ -218,7 +211,11 @@ fn run() -> Result<i32> {
     settings.print_warnings();
 
     // A piped script is read, and checked, before the kernel is started.
-    let script = if std::io::stdin().is_terminal() { None } else { Some(read_script()?) };
+    let mode = if std::io::stdin().is_terminal() { Mode::Interactive } else { Mode::Piped };
+    let script = match mode {
+        Mode::Interactive => None,
+        Mode::Piped => Some(read_script()?),
+    };
 
     // Ctrl-C outside of line editing (i.e. while R is busy) interrupts the
     // kernel rather than killing the console. While the console starts, it
@@ -254,7 +251,7 @@ fn run() -> Result<i32> {
     // From before the banner, so keys typed as soon as it shows are kept too.
     #[cfg(unix)]
     let _typeahead = typeahead::Typeahead::keep();
-    let mut repl = Repl::start(client, origin, settings, interrupted, ide)?;
+    let mut repl = Repl::start(client, origin, mode, settings, interrupted, ide)?;
 
     match script {
         None => repl.run(),

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use nu_ansi_term::{Color, Style};
 use reedline::{
     default_emacs_keybindings, DefaultHinter, EditCommand, Emacs, FileBackedHistory, Highlighter, IdeMenu,
@@ -162,6 +162,14 @@ pub enum Origin {
     Attached(PathBuf),
 }
 
+/// How the console runs, decided once by `main` from whether stdin is a
+/// terminal. Interactive mode has line editors; piped mode runs a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Interactive,
+    Piped,
+}
+
 pub struct Repl {
     client: Arc<Mutex<KernelClient>>,
     editor: Option<Reedline>,
@@ -177,7 +185,7 @@ pub struct Repl {
     partial_on_stderr: bool,
     /// Standard input is a terminal. Otherwise this is a batch run: R's
     /// stderr, errors and notes go to stderr, and nothing is asked or opened.
-    interactive: bool,
+    mode: Mode,
     /// Paint stdout / stderr: only when it is a terminal and `NO_COLOR` is unset.
     color_out: bool,
     color_err: bool,
@@ -400,6 +408,7 @@ impl Repl {
     pub fn start(
         client: KernelClient,
         origin: Origin,
+        mode: Mode,
         settings: Config,
         interrupted: Arc<AtomicBool>,
         ide: Option<(u16, String)>,
@@ -417,7 +426,7 @@ impl Repl {
             interrupted,
             partial_line: String::new(),
             partial_on_stderr: false,
-            interactive: std::io::stdin().is_terminal(),
+            mode,
             color_out: wants_color(&std::io::stdout()),
             color_err: wants_color(&std::io::stderr()),
             pipe_closed: false,
@@ -441,8 +450,7 @@ impl Repl {
             held_debug: DebugHold::default(),
             settings,
         };
-        let interactive = std::io::stdin().is_terminal();
-        let (info, backend) = match repl.connect_session(ide, interactive) {
+        let (info, backend) = match repl.connect_session(ide) {
             Ok(started) => started,
             Err(err) => {
                 // Ctrl-C: a session we started ends as `q()` would, rather
@@ -455,7 +463,7 @@ impl Repl {
             },
         };
 
-        if interactive {
+        if mode == Mode::Interactive {
             let r_version = info["language_info"]["version"].as_str().unwrap_or("R");
             let ark = info["implementation_version"].as_str().unwrap_or("?");
             let how = match &repl.origin {
@@ -481,8 +489,8 @@ impl Repl {
                 println!("{}", dim.paint(format!("{complete} · {newline} newline · Ctrl-C interrupts · Ctrl-D quits")));
             }
             repl.replay_startup_output();
-            repl.editor = Some(repl.build_editor(backend.clone(), kitty)?);
             (repl.completion, repl.kitty) = (backend, kitty);
+            repl.editor = Some(repl.build_editor()?);
             repl.spawn_idle_pump();
             repl.input_editor = Some(Reedline::create());
         }
@@ -492,7 +500,7 @@ impl Repl {
     /// Waits for the session to be ready, then opens the comms the console
     /// uses. Returns the kernel's `kernel_info` and how to complete. Ctrl-C
     /// fails it with [`StartupInterrupted`].
-    fn connect_session(&mut self, ide: Option<(u16, String)>, interactive: bool) -> Result<(Value, CompletionBackend)> {
+    fn connect_session(&mut self, ide: Option<(u16, String)>) -> Result<(Value, CompletionBackend)> {
         let mut waiting = Waiting { since: Instant::now(), noted: false };
         let info = self.wait_ready(&mut waiting)?;
         self.open_ui_comm(&mut waiting)?;
@@ -513,7 +521,7 @@ impl Repl {
         if let Some(ui) = &self.ui_comm {
             self.plots.set_ui_comm(ui);
         }
-        if self.image_protocol.is_some() && self.interactive {
+        if self.image_protocol.is_some() && self.interactive() {
             self.plots.size_plots_to_terminal();
         }
         self.sync_plot_size();
@@ -533,7 +541,7 @@ impl Repl {
         } else if let Some(ide) = &self.ide {
             // Hosted: the IDE owns the kernel's one LSP connection.
             CompletionBackend::Ide(ide.clone())
-        } else if interactive {
+        } else if self.interactive() {
             match self.open_lsp() {
                 Ok(lsp) => CompletionBackend::Lsp(Arc::new(Mutex::new(lsp))),
                 Err(err) if err.is::<StartupInterrupted>() => return Err(err),
@@ -562,11 +570,12 @@ impl Repl {
         self.finish_line();
     }
 
-    /// `kitty`: whether the terminal supports the kitty keyboard protocol
-    /// (asked once at startup, see `kitty_protocol_available`). Also builds
-    /// the fresh editor of `new_prompt_after_output`, so it takes everything
-    /// else from `self`.
-    fn build_editor(&self, backend: CompletionBackend, kitty: bool) -> Result<Reedline> {
+    /// Builds a line editor from `self`'s settings, completion backend and
+    /// kitty flag (whether the terminal supports the kitty keyboard protocol,
+    /// asked once at startup). Also builds the fresh editor of
+    /// `new_prompt_after_output`.
+    fn build_editor(&self) -> Result<Reedline> {
+        let (backend, kitty) = (self.completion.clone(), self.kitty);
         let settings = &self.settings;
         let mut keybindings = default_emacs_keybindings();
         // Esc first, so that Enter runs the line rather than taking a suggestion.
@@ -914,7 +923,9 @@ impl Repl {
             // After a yield, the partially typed buffer is kept (by reedline,
             // or carried over to the new editor).
             self.new_prompt_after_output()?;
-            let editor = self.editor.as_mut().expect("interactive editor");
+            let Some(editor) = self.editor.as_mut() else {
+                bail!("the interactive console has no line editor");
+            };
             let signal = editor.read_line(&prompt)?;
             // Only a yield leaves the prompt drawn; after Enter, Ctrl-C or
             // Ctrl-D, output goes below it and mustn't erase it.
@@ -1034,7 +1045,7 @@ impl Repl {
     /// Standalone: interactive output (htmlwidgets, Shiny, help, files) goes to
     /// `$BROWSER`, or the system's default opener.
     fn open_externally(&mut self, target: &str, title: &str) {
-        if !self.interactive {
+        if !self.interactive() {
             // A batch run has no one to look at it, and a server could block it.
             self.clear_prompt();
             self.finish_line();
@@ -1099,7 +1110,7 @@ impl Repl {
         let (buffer, cursor) = (old.current_buffer_contents().to_string(), old.current_insertion_point());
         // Dropped first, so its history is written out for the new one to read.
         drop(old);
-        let mut editor = self.build_editor(self.completion.clone(), self.kitty)?;
+        let mut editor = self.build_editor()?;
         editor.run_edit_commands(&[
             EditCommand::InsertString(buffer),
             EditCommand::MoveToPosition { position: cursor, select: false },
@@ -1323,7 +1334,7 @@ impl Repl {
         let full_prompt = format!("{}{}", std::mem::take(&mut self.partial_line), prompt);
         // Piped mode has no editor to redraw it: the prompt is output, and
         // is answered with an empty line.
-        if self.input_editor.is_none() {
+        if !self.interactive() {
             if !full_prompt.is_empty() {
                 self.emit(&format!("{full_prompt}\n"), None);
             }
@@ -1454,7 +1465,7 @@ impl Repl {
         self.clear_prompt();
         // In a batch run, what is styled (R's stderr, errors, messages, notes)
         // is not output: it goes to stderr.
-        let to_err = !self.interactive && style.is_some();
+        let to_err = !self.interactive() && style.is_some();
         let painted = match style {
             Some(style) if if to_err { self.color_err } else { self.color_out } => style.paint(text).to_string(),
             _ => text.to_string(),
@@ -1484,9 +1495,13 @@ impl Repl {
             let mut out = std::io::stdout().lock();
             write!(out, "{text}").and_then(|()| out.flush())
         };
-        if !to_err && result.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) && !self.interactive {
+        if !to_err && result.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) && !self.interactive() {
             self.pipe_closed = true;
         }
+    }
+
+    fn interactive(&self) -> bool {
+        self.mode == Mode::Interactive
     }
 
     fn kernel_exited(&mut self) -> bool {
