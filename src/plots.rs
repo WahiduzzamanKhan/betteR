@@ -764,6 +764,194 @@ mod tests {
         assert!(matches!(relay.handle_ui(&ui), PlotEvent::Open { .. }));
     }
 
+    /// A hosted relay whose IDE is a loopback socket; what the relay sends
+    /// to the IDE arrives on the channel, one parsed message at a time.
+    fn hosted_relay() -> (PlotRelay, std::sync::mpsc::Receiver<Value>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { return };
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["type"] != "hello" {
+                    let _ = tx.send(msg);
+                }
+            }
+        });
+        let ide = Ide::connect(port, "token", Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+        (PlotRelay::new(Some(ide)), rx)
+    }
+
+    fn sent(rx: &std::sync::mpsc::Receiver<Value>) -> Value {
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a message for the IDE")
+    }
+
+    fn nothing_sent(rx: &std::sync::mpsc::Receiver<Value>) {
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+    }
+
+    fn reply(msg_type: &str, parent: &str, content: Value) -> Message {
+        Message { header: json!({ "msg_type": msg_type }), parent_header: json!({ "msg_id": parent }), content }
+    }
+
+    #[test]
+    fn hosted_plots_are_relayed_to_the_ide() {
+        let (relay, rx) = hosted_relay();
+        assert!(relay.hosted());
+        let pre = json!({ "data": "QQ", "mime_type": "image/png" });
+        let open = comm("comm_open", json!({ "comm_id": "p", "target_name": PLOT_COMM_TARGET, "data": { "pre_render": pre } }));
+        assert!(matches!(relay.handle(&open), PlotEvent::Handled));
+        let msg = sent(&rx);
+        assert_eq!((msg["type"].as_str(), msg["comm_id"].as_str()), (Some("plot_open"), Some("p")));
+        assert_eq!(msg["pre_render"]["data"], "QQ==");
+        // Hosted, earlier plots stay open.
+        relay.track_plot("q");
+        assert!(relay.pending_closes.lock().unwrap().is_empty());
+
+        // An update is announced; a render reply answers the IDE's request.
+        let update = comm("comm_msg", json!({ "comm_id": "q", "data": { "method": "update", "params": { "pre_render": pre } } }));
+        assert!(matches!(relay.handle(&update), PlotEvent::Handled));
+        assert_eq!(sent(&rx)["type"], "plot_update");
+        relay.pending.lock().unwrap().insert("m1".into(), json!(7));
+        let done = reply("comm_msg", "m1", json!({ "comm_id": "q", "data": { "result": { "data": "QQ" } } }));
+        assert!(matches!(relay.handle(&done), PlotEvent::Handled));
+        let msg = sent(&rx);
+        assert_eq!((msg["type"].as_str(), msg["id"].as_u64()), (Some("plot_render_reply"), Some(7)));
+        assert_eq!(msg["result"]["data"], "QQ==");
+        assert!(relay.pending.lock().unwrap().is_empty());
+
+        // Closing tells the IDE once; a second close is not ours.
+        let close = comm("comm_close", json!({ "comm_id": "q" }));
+        assert!(matches!(relay.handle(&close), PlotEvent::Handled));
+        assert_eq!(sent(&rx)["type"], "plot_close");
+        assert!(matches!(relay.handle(&close), PlotEvent::None));
+        nothing_sent(&rx);
+    }
+
+    #[test]
+    fn standalone_plots_are_drawn_or_ignored() {
+        let relay = PlotRelay::new(None);
+        let pre = json!({ "data": "QQ", "mime_type": "image/png" });
+        let open = comm("comm_open", json!({ "comm_id": "p", "target_name": PLOT_COMM_TARGET, "data": { "pre_render": pre } }));
+        assert!(matches!(relay.handle(&open), PlotEvent::Image(data) if data == "QQ=="));
+        // Not a PNG: nothing to draw.
+        let svg = comm("comm_open", json!({ "comm_id": "s", "target_name": PLOT_COMM_TARGET, "data": { "pre_render": { "data": "x", "mime_type": "image/svg+xml" } } }));
+        assert!(matches!(relay.handle(&svg), PlotEvent::Handled));
+        // Methods other than update and show are swallowed.
+        let other = comm("comm_msg", json!({ "comm_id": "s", "data": { "method": "render" } }));
+        assert!(matches!(relay.handle(&other), PlotEvent::Handled));
+        // Messages of no comm are not ours.
+        assert!(matches!(relay.handle(&comm("comm_msg", json!({ "comm_id": "zz" }))), PlotEvent::None));
+        assert!(matches!(relay.handle(&comm("status", json!({}))), PlotEvent::None));
+    }
+
+    #[test]
+    fn the_data_viewer_needs_the_ide() {
+        // Standalone: a note, and the comm is closed so ark doesn't keep it.
+        let relay = PlotRelay::new(None);
+        let open = comm("comm_open", json!({ "comm_id": "d", "target_name": DATA_EXPLORER_COMM_TARGET, "data": {} }));
+        assert!(matches!(relay.handle(&open), PlotEvent::Note(_)));
+        assert_eq!(*relay.pending_closes.lock().unwrap(), ["d"]);
+        assert!(relay.console_comms().is_empty());
+
+        // Hosted: opened, events and close relayed, then forgotten.
+        let (relay, rx) = hosted_relay();
+        assert!(matches!(relay.handle(&open), PlotEvent::Handled));
+        let msg = sent(&rx);
+        assert_eq!((msg["type"].as_str(), msg["target"].as_str()), (Some("comm_open"), Some(DATA_EXPLORER_COMM_TARGET)));
+        assert_eq!(relay.console_comms(), ["d"]);
+        let event = comm("comm_msg", json!({ "comm_id": "d", "data": { "method": "data_update", "params": { "a": 1 } } }));
+        assert!(matches!(relay.handle(&event), PlotEvent::Handled));
+        let msg = sent(&rx);
+        assert_eq!((msg["type"].as_str(), msg["method"].as_str(), msg["params"]["a"].as_u64()), (Some("comm_event"), Some("data_update"), Some(1)));
+        assert!(matches!(relay.handle(&comm("comm_close", json!({ "comm_id": "d" }))), PlotEvent::Handled));
+        assert_eq!(sent(&rx)["type"], "comm_closed");
+        assert!(relay.console_comms().is_empty());
+    }
+
+    #[test]
+    fn rpc_replies_go_back_to_the_ide() {
+        let (relay, rx) = hosted_relay();
+        relay.pending_rpc.lock().unwrap().insert("m".into(), json!(3));
+        let answer = reply("comm_msg", "m", json!({ "comm_id": "d", "data": { "result": { "rows": 2 }, "error": null } }));
+        assert!(matches!(relay.handle(&answer), PlotEvent::Handled));
+        let msg = sent(&rx);
+        assert_eq!((msg["type"].as_str(), msg["id"].as_u64(), msg["result"]["rows"].as_u64()), (Some("comm_rpc_reply"), Some(3), Some(2)));
+        // An answer is taken once.
+        assert!(matches!(relay.handle(&answer), PlotEvent::None));
+        nothing_sent(&rx);
+    }
+
+    #[test]
+    fn variables_and_ui_comms_are_relayed_hosted() {
+        let (relay, rx) = hosted_relay();
+        relay.set_variables_comm("v");
+        relay.set_ui_comm("ui");
+        let refresh = comm("comm_msg", json!({ "comm_id": "v", "data": { "method": "refresh", "params": { "n": 1 } } }));
+        assert!(matches!(relay.handle(&refresh), PlotEvent::Handled));
+        let msg = sent(&rx);
+        assert_eq!((msg["type"].as_str(), msg["method"].as_str()), (Some("variables_event"), Some("refresh")));
+        // prompt_state is forwarded but left to the REPL too.
+        let prompt = comm("comm_msg", json!({ "comm_id": "ui", "data": { "method": "prompt_state", "params": { "p": "> " } } }));
+        assert!(matches!(relay.handle(&prompt), PlotEvent::None));
+        assert_eq!(sent(&rx)["type"], "prompt_state");
+        let url = comm("comm_msg", json!({ "comm_id": "ui", "data": { "method": "show_url", "params": { "url": "http://x" } } }));
+        assert!(matches!(relay.handle(&url), PlotEvent::Handled));
+        assert_eq!(sent(&rx)["type"], "show_url");
+        // Other UI events are the REPL's.
+        let width = comm("comm_msg", json!({ "comm_id": "ui", "data": { "method": "working_directory" } }));
+        assert!(matches!(relay.handle(&width), PlotEvent::None));
+        nothing_sent(&rx);
+    }
+
+    #[test]
+    fn standalone_ui_and_help_open_in_the_system_browser() {
+        let relay = PlotRelay::new(None);
+        relay.set_ui_comm("ui");
+        relay.set_help_comm("h");
+        let ui = |method: &str, params: Value| comm("comm_msg", json!({ "comm_id": "ui", "data": { "method": method, "params": params } }));
+        match relay.handle(&ui("show_html_file", json!({ "path": "/t/w.html", "title": "W" }))) {
+            PlotEvent::Open { target, title } => assert_eq!((target.as_str(), title.as_str()), ("/t/w.html", "W")),
+            _ => panic!("expected Open"),
+        }
+        match relay.handle(&ui("open_with_system", json!({ "path": "/t/f.pdf" }))) {
+            PlotEvent::Open { title, .. } => assert_eq!(title, "R"),
+            _ => panic!("expected Open"),
+        }
+        // No path: nothing to open, but not the REPL's either.
+        assert!(matches!(relay.handle(&ui("show_url", json!({}))), PlotEvent::Handled));
+        let help = |params: Value| comm("comm_msg", json!({ "comm_id": "h", "data": { "method": "show_help", "params": params } }));
+        match relay.handle(&help(json!({ "kind": "url", "content": "http://localhost:1/h" }))) {
+            PlotEvent::Open { target, title } => assert_eq!((target.as_str(), title.as_str()), ("http://localhost:1/h", "R help")),
+            _ => panic!("expected Open"),
+        }
+        assert!(matches!(relay.handle(&help(json!({ "kind": "html", "content": "<p>" }))), PlotEvent::Handled));
+    }
+
+    #[test]
+    fn help_topic_lookups_are_answered_to_the_ide() {
+        let (relay, rx) = hosted_relay();
+        relay.set_help_comm("h");
+        relay.pending_help.lock().unwrap().insert("m".into(), json!(9));
+        let found = reply("comm_msg", "m", json!({ "comm_id": "h", "data": { "result": true } }));
+        assert!(matches!(relay.handle(&found), PlotEvent::Handled));
+        let msg = sent(&rx);
+        assert_eq!((msg["type"].as_str(), msg["id"].as_u64(), msg["found"].as_bool()), (Some("help_topic_reply"), Some(9), Some(true)));
+        assert!(msg.get("error").is_none());
+        relay.pending_help.lock().unwrap().insert("m2".into(), json!(10));
+        let failed = reply("comm_msg", "m2", json!({ "comm_id": "h", "data": { "result": false, "error": "no" } }));
+        relay.handle(&failed);
+        let msg = sent(&rx);
+        assert_eq!((msg["found"].as_bool(), msg["error"].as_str()), (Some(false), Some("no")));
+        // A page the IDE should show.
+        let page = comm("comm_msg", json!({ "comm_id": "h", "data": { "method": "show_help", "params": { "kind": "url", "content": "u" } } }));
+        relay.handle(&page);
+        assert_eq!(sent(&rx)["type"], "show_help");
+    }
+
     fn detect(vars: &[(&str, &str)]) -> Option<ImageProtocol> {
         detect_from_env(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()).unwrap_or_default())
     }
