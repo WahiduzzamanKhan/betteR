@@ -119,9 +119,30 @@ fn recv_decoded(socket: &zmq::Socket, key: Option<&[u8]>) -> Result<Option<Messa
     }
 }
 
+/// The key to sign and verify messages with, or `None` when the kernel uses no
+/// key. Fails for a signature scheme this client can't verify.
+fn signing_key(info: &ConnectionInfo) -> Result<Option<Vec<u8>>> {
+    if info.key.is_empty() {
+        return Ok(None);
+    }
+    if info.signature_scheme != "hmac-sha256" {
+        bail!("unsupported signature scheme {}", info.signature_scheme);
+    }
+    Ok(Some(info.key.as_bytes().to_vec()))
+}
+
+/// A SUB socket on the kernel's IOPub port, subscribed to everything. It keeps
+/// its context alive. Connecting before the kernel binds is fine.
+fn subscriber(ctx: &zmq::Context, info: &ConnectionInfo) -> Result<zmq::Socket> {
+    let socket = ctx.socket(zmq::SUB)?;
+    socket.set_linger(0)?;
+    socket.set_subscribe(b"")?;
+    socket.connect(&info.endpoint(info.iopub_port))?;
+    Ok(socket)
+}
+
 /// A listen-only IOPub subscriber.
 pub struct IopubListener {
-    _ctx: zmq::Context,
     socket: zmq::Socket,
     key: Option<Vec<u8>>,
 }
@@ -130,16 +151,9 @@ impl IopubListener {
     /// Subscribes to everything. Connecting before the kernel binds is fine:
     /// ZeroMQ connects (and subscribes) as soon as the port opens.
     pub fn connect(info: &ConnectionInfo) -> Result<Self> {
-        let ctx = zmq::Context::new();
-        let socket = ctx.socket(zmq::SUB)?;
-        socket.set_linger(0)?;
-        socket.set_subscribe(b"")?;
-        socket.connect(&info.endpoint(info.iopub_port))?;
-        Ok(Self {
-            _ctx: ctx,
-            socket,
-            key: (!info.key.is_empty()).then(|| info.key.as_bytes().to_vec()),
-        })
+        let key = signing_key(info)?;
+        let socket = subscriber(&zmq::Context::new(), info)?;
+        Ok(Self { socket, key })
     }
 
     /// The next message, or `None` for one that was skipped (see [`recv_decoded`]).
@@ -157,7 +171,6 @@ pub enum Channel {
 }
 
 pub struct KernelClient {
-    _ctx: zmq::Context,
     shell: zmq::Socket,
     control: zmq::Socket,
     stdin: zmq::Socket,
@@ -169,9 +182,7 @@ pub struct KernelClient {
 
 impl KernelClient {
     pub fn connect(info: &ConnectionInfo) -> Result<Self> {
-        if !info.key.is_empty() && info.signature_scheme != "hmac-sha256" {
-            bail!("unsupported signature scheme {}", info.signature_scheme);
-        }
+        let key = signing_key(info)?;
         let ctx = zmq::Context::new();
         let session = uuid::Uuid::new_v4().to_string();
 
@@ -188,21 +199,17 @@ impl KernelClient {
         let shell = dealer(info.shell_port)?;
         let control = dealer(info.control_port)?;
         let stdin = dealer(info.stdin_port)?;
-        let iopub = ctx.socket(zmq::SUB)?;
-        iopub.set_linger(0)?;
-        iopub.set_subscribe(b"")?;
-        iopub.connect(&info.endpoint(info.iopub_port))?;
+        let iopub = subscriber(&ctx, info)?;
 
         let alive = Arc::new(AtomicBool::new(true));
         spawn_heartbeat(ctx.clone(), info.endpoint(info.hb_port), alive.clone());
 
         Ok(Self {
-            _ctx: ctx,
             shell,
             control,
             stdin,
             iopub,
-            key: (!info.key.is_empty()).then(|| info.key.as_bytes().to_vec()),
+            key,
             session,
             alive,
         })
