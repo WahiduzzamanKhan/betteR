@@ -313,12 +313,10 @@ impl KernelClient {
             }
         }
     }
-}
 
-impl KernelClient {
-    /// Asks `kernel_info` until the kernel answers, and returns the reply.
-    /// Waits for both the shell reply and an IOPub status for one of the
-    /// requests, which guarantees the IOPub subscription is live. A reply to
+    /// Asks `kernel_info` until the kernel answers, waiting for both the shell
+    /// reply and an IOPub status for one of the requests (which guarantees the
+    /// IOPub subscription is live), and returns the reply. A reply to
     /// any request this call sent counts: the kernel answers them in turn, so
     /// one stuck behind a long `execute` is answered as soon as it ends. Until
     /// the shell answers, requests are resent less and less often, since each

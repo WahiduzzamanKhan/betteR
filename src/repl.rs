@@ -648,8 +648,8 @@ impl Repl {
             .with_status_line(Box::new(SignatureLine::new(backend, self.generation.clone())))
             .with_edit_mode(Box::new(AutoCompleteMode::new(Emacs::new(keybindings), tab_pressed, popup)))
             .use_bracketed_paste(true)
-            // Lets terminals that support it report Shift-Enter (bound by reedline
-            // to a newline, like Alt-Enter) apart from Enter.
+            // Lets terminals that support it report Shift-Enter apart from Enter, so
+            // it can be the newline key.
             .use_kitty_keyboard_enhancement(kitty)
             .with_break_signal(self.wake.clone());
         if settings.history_suggestions() {
@@ -735,7 +735,10 @@ impl Repl {
     }
 
     /// The UI comm gives us prompt changes (e.g. `Browse[1]>`) and lets R
-    /// format output to the terminal width. Ark opens it, and sends the first
+    /// format output to the terminal width. It also carries the frontend calls
+    /// the console answers: `show_html_file`, `show_url`, `open_with_system`,
+    /// `show_message`, plot render settings, and `evaluate_code`. Hosted, the
+    /// IDE also gets the `prompt_state` relay. Ark opens it, and sends the first
     /// `prompt_state`, once R is at a prompt: after the site and user profiles,
     /// which run after `kernel_info` is answered, or after the code an
     /// attached session is busy with. Everything sent later queues behind it
