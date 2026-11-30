@@ -201,7 +201,7 @@ plot(1:10)               # drawn inline in iTerm2, WezTerm, kitty, Ghostty, Kons
 
 ### Plots, help and interactive output
 
-- **Plots** are drawn inline in terminals with an image protocol: iTerm2, WezTerm, kitty, Ghostty, Konsole (as Sixel), and Windows Terminal 1.22 or later (as Sixel). Inside tmux or VS Code's terminal nothing is detected, since images don't get through (see below for VS Code). Elsewhere, `better` prints a short note instead (with `startup.inline_plots = "none"`, a note that inline images are off). To choose the protocol yourself, or turn images off, use the setting [`startup.inline_plots`](#settings). VS Code's integrated terminal can show them with `startup.inline_plots = "iterm"` and the setting `terminal.integrated.enableImages` turned on.
+- **Plots** are drawn inline in terminals with an image protocol: iTerm2, WezTerm, kitty, Ghostty, Konsole (as Sixel), and Windows Terminal 1.22 or later (as Sixel). Inside tmux or VS Code's terminal nothing is detected, since images don't get through (see below for VS Code). Elsewhere, `better` prints a short note instead. To choose the protocol yourself, or turn images off, use the setting [`startup.inline_plots`](#settings). VS Code's integrated terminal can show them with `startup.inline_plots = "iterm"` and the setting `terminal.integrated.enableImages` turned on.
 - **Help pages** (`?mean`, `help("lm")`, `??regression`), **htmlwidgets** (plotly, leaflet, DT, …) and **Shiny apps** open in your default browser, or in the program named by `$BROWSER`.
 
 ### Settings
