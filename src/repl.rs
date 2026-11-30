@@ -819,6 +819,9 @@ impl Repl {
             loop {
                 std::thread::sleep(Duration::from_millis(50));
                 let Some(client) = client.upgrade() else { return };
+                // Even while an execute holds the client: an IDE request that
+                // waited too long is dropped and answered now, not run later.
+                plots.expire_requests();
                 let Ok(client) = client.try_lock() else { continue };
                 // Hosted plot traffic is relayed right here, without
                 // interrupting whatever is being typed at the prompt.

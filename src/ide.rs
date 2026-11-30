@@ -38,6 +38,10 @@
 //! relay request gets an answer when it has a reply type (`plot_render_reply`,
 //! `help_topic_reply`, `comm_rpc_reply`), with an `error` when it couldn't be
 //! sent to ark; `plot_settings` and the closes have none and are best effort.
+//! A relay request may carry `timeout_ms`, what was left of the IDE's timeout
+//! when it was sent: one still unsent to ark by then (R was busy) is dropped
+//! unrun and answered with an `error`, since the IDE reports it as failed.
+//! An older console ignores the field, so the IDE can't count on it.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
