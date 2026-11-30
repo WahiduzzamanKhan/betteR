@@ -216,7 +216,7 @@ pub struct Repl {
     /// Output starting with one of R's debugger lines (`Called from:`, `debug
     /// at`, ...), held until the prompt shows whether R really stopped in
     /// the browser, and since when.
-    held_debug: Option<(String, Instant)>,
+    held_debug: DebugHold,
     settings: Config,
 }
 
@@ -253,6 +253,38 @@ struct Waiting {
 
 /// Held output that no browser prompt claimed within this time is the user's own.
 const DEBUG_HOLD: Duration = Duration::from_secs(1);
+
+/// Output held back from the first line that looks like a debugger line, until
+/// the prompt shows whether R really stopped in the browser.
+#[derive(Default)]
+struct DebugHold(Option<(String, Instant)>);
+
+impl DebugHold {
+    /// Takes R's stdout: returns what to print now. From a line that starts
+    /// like a debugger line on, the text is held (and all later text with it).
+    fn feed(&mut self, text: &str, at_line_start: bool, now: Instant) -> String {
+        if let Some((held, _)) = &mut self.0 {
+            held.push_str(text);
+            return String::new();
+        }
+        match debug_lines_start(text, at_line_start) {
+            Some(i) => {
+                self.0 = Some((text[i..].to_string(), now));
+                text[..i].to_string()
+            },
+            None => text.to_string(),
+        }
+    }
+
+    /// Whether something has been held for longer than [`DEBUG_HOLD`].
+    fn expired(&self, now: Instant) -> bool {
+        self.0.as_ref().is_some_and(|(_, since)| now.duration_since(*since) > DEBUG_HOLD)
+    }
+
+    fn take(&mut self) -> Option<String> {
+        self.0.take().map(|(text, _)| text)
+    }
+}
 
 /// Ark hides R's debugger lines, since Positron shows the location in the
 /// editor. A terminal console needs them to follow along, so they're turned
@@ -406,7 +438,7 @@ impl Repl {
             plots: Arc::new(PlotRelay::new(None)),
             // Escapes drawn into a file or pipe would corrupt it.
             image_protocol: if std::io::stdout().is_terminal() { detect_image_protocol(settings.inline_plots()) } else { None },
-            held_debug: None,
+            held_debug: DebugHold::default(),
             settings,
         };
         let interactive = std::io::stdin().is_terminal();
@@ -1148,7 +1180,7 @@ impl Repl {
                 client.send(Channel::Control, "interrupt_request", json!({}))?;
                 return Ok(Outcome::Done { error: false, interrupted: true });
             }
-            if self.held_debug.as_ref().is_some_and(|(_, since)| since.elapsed() > DEBUG_HOLD) {
+            if self.held_debug.expired(Instant::now()) {
                 self.release_debug(false);
             }
             let channels = [Channel::Iopub, Channel::Stdin, Channel::Shell, Channel::Control];
@@ -1394,23 +1426,15 @@ impl Repl {
     /// R's standard output. From a line that starts like a debugger line on,
     /// it's held until the prompt shows what it was.
     fn write_stdout(&mut self, text: &str) {
-        if let Some((held, _)) = &mut self.held_debug {
-            held.push_str(text);
-            return;
-        }
-        match debug_lines_start(text, self.partial_line.is_empty()) {
-            Some(i) => {
-                self.emit(&text[..i], None);
-                self.held_debug = Some((text[i..].to_string(), Instant::now()));
-            },
-            None => self.emit(text, None),
-        }
+        let now = self.partial_line.is_empty();
+        let out = self.held_debug.feed(text, now, Instant::now());
+        self.emit(&out, None);
     }
 
     /// Prints held output: dimmed, without ark's own stepping lines, if R
     /// stopped in the browser (`at_browser`), otherwise as it came.
     fn release_debug(&mut self, at_browser: bool) {
-        let Some((text, _)) = self.held_debug.take() else {
+        let Some(text) = self.held_debug.take() else {
             return;
         };
         if at_browser {
@@ -1985,6 +2009,88 @@ mod tests {
         assert!(!is_comm(None, &with_id));
         assert!(!is_comm(None, &without_id));
         assert!(!is_comm(Some("c"), &without_id));
+    }
+
+    #[test]
+    fn the_newline_key_follows_the_setting_and_the_terminal() {
+        use super::{newline_key, Newline, NewlineKey};
+        let option = if cfg!(target_os = "macos") { "Option-Enter" } else { "Alt-Enter" };
+        let shift_works = |kitty, hosted| cfg!(windows) || kitty || hosted;
+        for (kitty, hosted) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (key, name) = newline_key(Newline::Auto, kitty, hosted);
+            if shift_works(kitty, hosted) {
+                assert_eq!((key, name), (NewlineKey::Shift, "Shift-Enter"));
+            } else {
+                assert_eq!((key, name), (NewlineKey::Alt, option));
+            }
+            // An explicit setting ignores the terminal.
+            assert_eq!(newline_key(Newline::ShiftEnter, kitty, hosted), (NewlineKey::Shift, "Shift-Enter"));
+            assert_eq!(newline_key(Newline::AltEnter, kitty, hosted), (NewlineKey::Alt, "Alt-Enter"));
+            assert_eq!(newline_key(Newline::OptEnter, kitty, hosted), (NewlineKey::Alt, option));
+        }
+    }
+
+    #[test]
+    fn debugger_output_is_held_from_its_first_line() {
+        use super::{DebugHold, DEBUG_HOLD};
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let mut hold = DebugHold::default();
+        // Ordinary output passes through.
+        assert_eq!(hold.feed("hello\n", true, t0), "hello\n");
+        assert!(hold.take().is_none());
+        // Output before the debugger line is printed, the rest held.
+        assert_eq!(hold.feed("out\ndebug at #1: x\n", true, t0), "out\n");
+        // Everything after is held whatever it looks like.
+        assert_eq!(hold.feed("more\n", true, t0), "");
+        assert!(!hold.expired(t0 + DEBUG_HOLD));
+        assert!(hold.expired(t0 + DEBUG_HOLD + std::time::Duration::from_millis(1)));
+        assert_eq!(hold.take().as_deref(), Some("debug at #1: x\nmore\n"));
+        assert!(hold.take().is_none() && !hold.expired(t0 + DEBUG_HOLD * 10));
+        // A debugger-looking start in the middle of a line is not held.
+        assert_eq!(hold.feed("debug at #1: x\n", false, t0), "debug at #1: x\n");
+    }
+
+    #[test]
+    fn the_end_of_text_is_a_row_and_a_byte_column() {
+        use super::end_point;
+        assert_eq!(end_point(""), (0, 0));
+        assert_eq!(end_point("abc"), (0, 3));
+        assert_eq!(end_point("a\nbc"), (1, 2));
+        assert_eq!(end_point("a\n"), (1, 0));
+        assert_eq!(end_point("a\n\n\nééé"), (3, 6));
+    }
+
+    #[test]
+    fn percent_escapes_are_decoded_leniently() {
+        use super::percent_decode;
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+        assert_eq!(percent_decode("%41%42"), "AB");
+        // Invalid UTF-8 is replaced, not an error.
+        assert_eq!(percent_decode("%FF"), "\u{FFFD}");
+        assert_eq!(percent_decode(""), "");
+    }
+
+    #[test]
+    fn iopub_output_interrupts_line_editing() {
+        use super::needs_main_loop;
+        let plots = crate::plots::PlotRelay::new(None);
+        let msg = |t: &str, content: Value| Message { header: json!({ "msg_type": t }), parent_header: json!({}), content };
+        for t in ["stream", "execute_result", "display_data", "error"] {
+            assert!(needs_main_loop(&msg(t, json!({})), None, &plots), "{t}");
+        }
+        assert!(!needs_main_loop(&msg("status", json!({})), None, &plots));
+        // The debugger's comm, only when it is the open one.
+        let dap = msg("comm_msg", json!({ "comm_id": "dap" }));
+        assert!(needs_main_loop(&dap, Some("dap"), &plots));
+        assert!(!needs_main_loop(&dap, Some("other"), &plots));
+        assert!(!needs_main_loop(&dap, None, &plots));
+        // Anything else is up to the plot relay.
+        let open = msg("comm_open", json!({ "comm_id": "p", "target_name": crate::plots::PLOT_COMM_TARGET }));
+        assert!(needs_main_loop(&open, None, &plots));
     }
 
     #[test]

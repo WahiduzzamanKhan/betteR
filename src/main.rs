@@ -69,7 +69,7 @@ struct Args {
     yes: bool,
 }
 
-fn parse_args() -> Result<Option<Args>> {
+fn parse_args(args_os: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Args>> {
     let mut args = Args {
         connection_file: None,
         log: None,
@@ -81,7 +81,7 @@ fn parse_args() -> Result<Option<Args>> {
         reset_config: false,
         yes: false,
     };
-    let mut it = std::env::args_os().skip(1);
+    let mut it = args_os;
     while let Some(os_arg) = it.next() {
         let arg = os_arg.to_string_lossy().into_owned();
         let mut os_value = || it.next().with_context(|| format!("{arg} needs a value"));
@@ -172,7 +172,7 @@ fn main() {
 }
 
 fn run() -> Result<i32> {
-    let Some(args) = parse_args()? else {
+    let Some(args) = parse_args(std::env::args_os().skip(1))? else {
         return Ok(0);
     };
 
@@ -271,4 +271,59 @@ fn read_script() -> Result<String> {
     String::from_utf8(bytes.to_vec()).map_err(|err| {
         anyhow::anyhow!("the script on standard input isn't valid UTF-8 (first bad byte at offset {})", err.utf8_error().valid_up_to())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<Args>> {
+        parse_args(args.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn no_arguments_gives_the_defaults() {
+        let args = parse(&[]).unwrap().unwrap();
+        assert!(args.connection_file.is_none() && args.log.is_none() && args.ide_port.is_none());
+        assert!(!args.lsp_stdio && !args.shutdown && !args.print_config && !args.reset_config && !args.yes);
+        assert!(args.settings.flags.is_empty());
+    }
+
+    #[test]
+    fn flags_and_values_are_read() {
+        let args = parse(&["-f", "k.json", "--log", "a.log", "--ide", "4040", "--shutdown", "--print-config", "--yes"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(args.connection_file.as_deref(), Some(std::path::Path::new("k.json")));
+        assert_eq!(args.log.as_deref(), Some(std::path::Path::new("a.log")));
+        assert_eq!(args.ide_port, Some(4040));
+        assert!(args.shutdown && args.print_config && args.yes && !args.reset_config && !args.lsp_stdio);
+        let args = parse(&["--connection-file", "c.json", "--lsp-stdio", "--reset-config"]).unwrap().unwrap();
+        assert_eq!(args.connection_file.as_deref(), Some(std::path::Path::new("c.json")));
+        assert!(args.lsp_stdio && args.reset_config);
+    }
+
+    #[test]
+    fn setting_flags_are_collected() {
+        let args = parse(&["--no-lsp", "--ark", "/x/ark"]).unwrap().unwrap();
+        let flags: Vec<_> = args.settings.flags.iter().map(|f| (f.flag, f.key.as_str(), f.value.as_str())).collect();
+        assert!(flags.contains(&("--no-lsp", "completion.lsp", "false")), "{flags:?}");
+        assert!(flags.contains(&("--ark", "startup.ark", "/x/ark")), "{flags:?}");
+    }
+
+    #[test]
+    fn bad_arguments_are_errors() {
+        let error = |args: &[&str]| parse(args).err().map(|e| e.to_string()).expect("an error");
+        assert!(error(&["--bogus"]).contains("unknown argument `--bogus`"));
+        assert!(error(&["--log"]).contains("needs a value"));
+        assert!(error(&["--ide"]).contains("needs a value"));
+        assert!(error(&["--ide", "http"]).contains("port number"));
+        assert!(error(&["--ide", "99999"]).contains("port number"));
+    }
+
+    #[test]
+    fn help_and_version_end_the_run() {
+        assert!(parse(&["--help"]).unwrap().is_none());
+        assert!(parse(&["-V"]).unwrap().is_none());
+    }
 }
