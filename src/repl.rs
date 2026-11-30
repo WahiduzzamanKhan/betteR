@@ -481,6 +481,10 @@ impl Repl {
         if let Some(ui) = &self.ui_comm {
             self.plots.set_ui_comm(ui);
         }
+        if self.image_protocol.is_some() && self.interactive {
+            self.plots.size_plots_to_terminal();
+        }
+        self.sync_plot_size();
         // Opening the help comm starts R's help server and ark's help proxy;
         // help pages then arrive as `show_help` events.
         let help = self.client.lock().unwrap().open_comm(HELP_COMM_TARGET, json!({}))?;
@@ -857,6 +861,8 @@ impl Repl {
                 if job.remember {
                     self.remember(&job.code);
                 }
+                // The window may have been resized while the line was typed.
+                self.sync_plot_size();
                 match self.execute_all(&job.code, job.location.as_ref(), true)? {
                     Outcome::KernelGone => break,
                     Outcome::Done { interrupted: true, .. } => self.discard_queue()?,
@@ -1347,7 +1353,15 @@ impl Repl {
         }
     }
 
+    /// Standalone with inline plots: sizes new plots to the terminal (see
+    /// [`PlotRelay::sync_terminal_size`]). The idle pump does this while the
+    /// prompt waits; this catches a resize that happened since.
+    fn sync_plot_size(&mut self) {
+        self.plots.sync_terminal_size(&self.client.lock().unwrap());
+    }
+
     fn sync_width(&mut self) {
+        self.sync_plot_size();
         let width = terminal_width();
         if width == self.width {
             return;

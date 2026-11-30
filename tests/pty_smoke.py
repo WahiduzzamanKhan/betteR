@@ -543,6 +543,27 @@ if not WINDOWS:
 ok, out = t.run("plot(1:3)")
 check("plot drawn inline (iTerm2 image protocol)", ok and "\x1b]1337;File=inline=1" in t.raw, out[-200:])
 
+def iterm_png_width(raw):
+    """The width of the last PNG drawn with the iTerm2 protocol in `raw`."""
+    import base64, struct
+    found = re.findall(r"\x1b\]1337;File=[^:]*:([A-Za-z0-9+/=]+)", raw)
+    return struct.unpack(">I", base64.b64decode(found[-1])[16:20])[0] if found else None
+
+if not WINDOWS:
+    # The terminal's pixel size (as TIOCGWINSZ reports it) sizes new plots, and
+    # a resize sends it again.
+    import fcntl, struct, termios
+    def set_pixels(w, h):
+        fcntl.ioctl(t.p.p.child_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, w, h))
+    for w, h in ((1000, 800), (500, 400)):
+        set_pixels(w, h)
+        t.idle(0.3)
+        t.raw = ""
+        ok, out = t.run("plot(1:3)")
+        check(f"inline plot is {w} px wide when the terminal is {w}x{h} px", ok and iterm_png_width(t.raw) == w,
+              str(iterm_png_width(t.raw)))
+    set_pixels(0, 0)
+
 ok, out = t.run("View(mtcars)")
 check("View() says it needs the VS Code extension", ok and "only works in VS Code" in out, out[-200:])
 
