@@ -40,10 +40,16 @@ BROWSE = (READY, r"Browse\[1\]> ")
 results = {}
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def free_ports(n):
+    """n distinct free ports: all sockets stay bound until every port is read."""
+    socks = [socket.socket() for _ in range(n)]
+    try:
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
 
 # Every temp dir lives under one root, removed at exit (atexit runs after an
 # early failure too; the kernels registered below are killed before it).
@@ -76,7 +82,7 @@ def start_kernel(cwd):
     session = mkdtemp()
     conn = os.path.join(session, "kernel.json")
     with open(conn, "w") as f:
-        json.dump({**{p: free_port() for p in ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")},
+        json.dump({**dict(zip(("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port"), free_ports(5))),
                    "ip": "127.0.0.1", "key": "smoke", "transport": "tcp", "signature_scheme": "hmac-sha256"}, f)
     kernel = subprocess.Popen([BIN, "--kernel", "--connection_file", conn, "--log", os.path.join(session, "ark.log")],
                               cwd=cwd, env=isolated_env())

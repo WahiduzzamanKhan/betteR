@@ -247,8 +247,15 @@ fn stderr_to_log(log: &Path) -> Stdio {
     std::fs::OpenOptions::new().create(true).append(true).open(log).map_or_else(|_| Stdio::null(), Stdio::from)
 }
 
-fn free_port() -> Result<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+/// `N` distinct free ports: every listener stays open until all the ports
+/// are read, so no two can be the same (as jupyter_client does).
+fn free_ports<const N: usize>() -> Result<[u16; N]> {
+    let listeners = (0..N).map(|_| TcpListener::bind("127.0.0.1:0")).collect::<std::io::Result<Vec<_>>>()?;
+    let mut ports = [0; N];
+    for (port, listener) in ports.iter_mut().zip(&listeners) {
+        *port = listener.local_addr()?.port();
+    }
+    Ok(ports)
 }
 
 pub fn spawn(
@@ -285,12 +292,13 @@ fn start(
     settings: &Config,
 ) -> Result<(SpawnedKernel, ConnectionInfo)> {
 
+    let [shell_port, iopub_port, stdin_port, control_port, hb_port] = free_ports()?;
     let info = ConnectionInfo {
-        shell_port: free_port()?,
-        iopub_port: free_port()?,
-        stdin_port: free_port()?,
-        control_port: free_port()?,
-        hb_port: free_port()?,
+        shell_port,
+        iopub_port,
+        stdin_port,
+        control_port,
+        hb_port,
         ip: "127.0.0.1".into(),
         key: uuid::Uuid::new_v4().simple().to_string(),
         transport: "tcp".into(),
@@ -395,6 +403,17 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_ports_are_distinct() {
+        for _ in 0..50 {
+            let ports: [u16; 5] = free_ports().unwrap();
+            let mut sorted = ports.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), 5, "{ports:?}");
+        }
+    }
 
     #[test]
     fn how_a_session_ended() {
