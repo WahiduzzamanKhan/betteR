@@ -1,6 +1,6 @@
 [package]
 name = "better"
-version = "0.2.0"
+version = "0.3.0-rc.1"
 edition = "2024"
 rust-version = "1.95"
 description = "A modern R console for the terminal, with the ark R kernel built in"
