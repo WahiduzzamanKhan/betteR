@@ -17,13 +17,13 @@ use reedline::{
 };
 use serde_json::{json, Value};
 
-use crate::assist::{AutoCompleteMode, CompletionMenu, Docs, Generation, SignatureLine, COMPLETION_MENU};
+use crate::assist::{AutoCompleteMode, CompletionMenu, Docs, Generation, LspCompleter, SignatureLine, Trigger, COMPLETION_MENU};
 use crate::config::{Accept, Config, Newline, Popup};
 use crate::highlight::RHighlighter;
 use crate::ide::Ide;
 use crate::jupyter::{Channel, KernelClient, Message};
 use crate::kernel::{SessionEnd, SpawnedKernel, QUIT_GRACE};
-use crate::lsp::{CompletionBackend, LspClient, LspCompleter, Trigger};
+use crate::lsp::{CompletionBackend, LspClient};
 use crate::plots::{
     detect_image_protocol, inline_image, ImageProtocol, PlotEvent, CommRelay, HELP_COMM_TARGET, VARIABLES_COMM_TARGET,
 };
