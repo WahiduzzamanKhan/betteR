@@ -8,6 +8,7 @@
 //! Read once at startup; the console only writes the file to create the
 //! template or reset it.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
@@ -57,43 +58,46 @@ struct Key {
 
 /// Every setting, in the order of the template and `--print-config`.
 static KEYS: &[Key] = &[
-    Key { name: "startup.r_home", kind: Kind::Path, default: Value::Text(String::new()) },
-    Key { name: "startup.ark", kind: Kind::Path, default: Value::Text(String::new()) },
+    Key { name: "startup.r_home", kind: Kind::Path, default: Value::Text(Cow::Borrowed("")) },
+    Key { name: "startup.ark", kind: Kind::Path, default: Value::Text(Cow::Borrowed("")) },
     Key { name: "startup.banner", kind: Kind::Bool, default: Value::Bool(true) },
     Key {
         name: "startup.inline_plots",
         kind: Kind::Choice(&["auto", "iterm", "kitty", "sixel", "none"]),
-        default: Value::Text(String::new()),
+        default: Value::Text(Cow::Borrowed("auto")),
     },
     Key { name: "completion.lsp", kind: Kind::Bool, default: Value::Bool(true) },
-    Key { name: "completion.popup", kind: Kind::Choice(&["typing", "tab"]), default: Value::Text(String::new()) },
+    Key {
+        name: "completion.popup",
+        kind: Kind::Choice(&["typing", "tab"]),
+        default: Value::Text(Cow::Borrowed("typing")),
+    },
     Key { name: "completion.min_chars", kind: Kind::Int { min: 0, max: 10 }, default: Value::Int(3) },
     Key { name: "completion.delay_ms", kind: Kind::Int { min: 0, max: 2000 }, default: Value::Int(0) },
-    Key { name: "completion.accept", kind: Kind::Choice(&["tab", "enter"]), default: Value::Text(String::new()) },
+    Key {
+        name: "completion.accept",
+        kind: Kind::Choice(&["tab", "enter"]),
+        default: Value::Text(Cow::Borrowed("tab")),
+    },
     Key { name: "completion.max_suggestions", kind: Kind::Int { min: 1, max: 50 }, default: Value::Int(5) },
     Key {
         name: "editing.newline",
         kind: Kind::Choice(&["auto", "shift_enter", "alt_enter", "opt_enter"]),
-        default: Value::Text(String::new()),
+        default: Value::Text(Cow::Borrowed("auto")),
     },
     Key { name: "history.size", kind: Kind::Int { min: 0, max: i64::MAX }, default: Value::Int(10_000) },
     Key { name: "history.suggestions", kind: Kind::Bool, default: Value::Bool(true) },
 ];
 
 impl Key {
-    /// A choice's default is its first value (a static can't build a `String`
-    /// with text in it).
     fn default_value(&self) -> Value {
-        match (self.kind, &self.default) {
-            (Kind::Choice(values), _) => Value::Text(values[0].to_string()),
-            (_, value) => value.clone(),
-        }
+        self.default.clone()
     }
 
     /// A value from the config file.
     fn parse_toml(&self, value: &toml::Value) -> Result<Value, String> {
         let value = match (self.kind, value) {
-            (Kind::Path | Kind::Choice(_), toml::Value::String(s)) => Value::Text(s.clone()),
+            (Kind::Path | Kind::Choice(_), toml::Value::String(s)) => Value::Text(Cow::Owned(s.clone())),
             (Kind::Bool, toml::Value::Boolean(b)) => Value::Bool(*b),
             (Kind::Int { .. }, toml::Value::Integer(i)) => Value::Int(*i),
             _ => return Err(format!("must be {}, not {}", self.expected(), toml_type(value))),
@@ -104,7 +108,7 @@ impl Key {
     /// A value from the command line or the environment, as typed.
     fn parse_text(&self, text: &str) -> Result<Value, String> {
         let value = match self.kind {
-            Kind::Path | Kind::Choice(_) => Value::Text(unquote(text).to_string()),
+            Kind::Path | Kind::Choice(_) => Value::Text(Cow::Owned(unquote(text).to_string())),
             Kind::Bool => match text {
                 "true" => Value::Bool(true),
                 "false" => Value::Bool(false),
@@ -123,7 +127,7 @@ impl Key {
             (Kind::Int { min, max }, Value::Int(i)) if i < &min || i > &max => {
                 Err(format!("must be {}, not {i}", self.expected()))
             },
-            (Kind::Choice(values), Value::Text(s)) if !values.contains(&s.as_str()) => {
+            (Kind::Choice(values), Value::Text(s)) if !values.contains(&s.as_ref()) => {
                 Err(format!("must be {}, not \"{s}\"", self.expected()))
             },
             _ => Ok(value),
@@ -169,7 +173,7 @@ fn unquote(text: &str) -> &str {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
-    Text(String),
+    Text(Cow<'static, str>),
     Bool(bool),
     Int(i64),
 }
@@ -178,7 +182,7 @@ impl fmt::Display for Value {
     /// As TOML writes it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Value::Text(s) => write!(f, "{}", toml::Value::String(s.clone())),
+            Value::Text(s) => write!(f, "{}", toml::Value::String(s.to_string())),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Int(i) => write!(f, "{i}"),
         }
@@ -372,7 +376,7 @@ impl Config {
         let get = |var| env(var).filter(|v| !v.is_empty());
         // R's own variable, not deprecated.
         if let Some(home) = get("R_HOME") {
-            self.put("startup.r_home", Value::Text(home), Source::Env("R_HOME"));
+            self.put("startup.r_home", Value::Text(Cow::Owned(home)), Source::Env("R_HOME"));
         }
         if let Some(value) = get("BETTER_INLINE_IMAGES") {
             self.deprecated("BETTER_INLINE_IMAGES", "startup.inline_plots", &value, &value);
@@ -436,7 +440,7 @@ impl Config {
 
     fn text(&self, name: &str) -> &str {
         match self.get(name) {
-            Value::Text(s) => s,
+            Value::Text(s) => s.as_ref(),
             _ => unreachable!("{name} is text"),
         }
     }
