@@ -301,6 +301,11 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  [{detail!r}]" if not ok else ""), flush=True)
 
 
+def xfail(name, why):
+    """A check that can't pass until a known console gap is closed: reported, not counted."""
+    print(f"XFAIL {name}  ({why})", flush=True)
+
+
 # Without the kitty protocol, Unix terminals send Shift-Enter as plain Enter;
 # Windows reports it through the console API.
 NEWLINE_KEY = "Shift-Enter" if WINDOWS else "Option-Enter" if sys.platform == "darwin" else "Alt-Enter"
@@ -314,6 +319,8 @@ MENU = "╭"
 # later control characters (Ctrl-U) as plain letters.
 SHIFT_ENTER = "\x1b[13;28;13;1;16;1_" if WINDOWS else "\x1b[13;2u"
 KITTY_ALT = "\x1b[13;3u"
+# On Windows, Alt-Enter as a win32-input-mode key event (Alt held: LEFT_ALT_PRESSED).
+WIN32_ALT_ENTER = "\x1b[13;28;13;1;2;1_"
 ALT_ENTER = "\x1b\r"
 
 
@@ -1282,8 +1289,20 @@ def newline_setting():
     # editing.newline: only the chosen key inserts a newline; the others run the
     # line. Without the kitty protocol, Shift-Enter arrives as Enter, so only
     # Alt-Enter (ESC CR, also Option-Enter's bytes) can be sent; with it, both.
-    if not WINDOWS:
-        OPTION = "Option-Enter" if sys.platform == "darwin" else "Alt-Enter"
+    # On Windows, keys come through the console API, so Shift-Enter is always
+    # told apart from Enter (no kitty protocol there): both keys are sent as
+    # ConPTY's win32-input-mode key events, and also Alt-Enter as ESC CR (what
+    # the VS Code extension sends), first, before any win32-input-mode key.
+    OPTION = "Option-Enter" if sys.platform == "darwin" else "Alt-Enter"
+    if WINDOWS:
+        cases = [
+            ("shift_enter", False, "Shift-Enter", {"Shift-Enter": "newline", "Alt-Enter": "runs"}),
+            ("alt_enter", False, "Alt-Enter", {"Alt-Enter (ESC CR)": "newline", "Alt-Enter": "newline",
+                                               "Shift-Enter": "runs"}),
+            ("opt_enter", False, OPTION, {"Alt-Enter": "newline", "Shift-Enter": "runs"}),
+        ]
+        keys = {False: {"Alt-Enter (ESC CR)": ALT_ENTER, "Alt-Enter": WIN32_ALT_ENTER, "Shift-Enter": SHIFT_ENTER}}
+    else:
         cases = [
             # (setting, kitty, banner key, {key sequence name: expected})
             ("shift_enter", False, "Shift-Enter", {"Alt-Enter": "runs"}),
@@ -1294,22 +1313,84 @@ def newline_setting():
             ("opt_enter", True, OPTION, {"Alt-Enter": "newline", "Shift-Enter": "runs"}),
         ]
         keys = {False: {"Alt-Enter": ALT_ENTER}, True: {"Alt-Enter": KITTY_ALT, "Shift-Enter": SHIFT_ENTER}}
-        for value, kitty, banner, expected in cases:
-            where = "kitty protocol" if kitty else "no kitty protocol"
-            t = Term(settings={**SETTINGS, "editing.newline": value}, kitty=kitty)
-            ok = t.expect("Ctrl-D quits", READY, TOP, timeout=60)
-            out = ANSI.sub("", t.raw)
-            check(f"newline = {value} ({where}): banner names {banner}", ok and f"{banner} newline" in out, out)
-            warned = "can't tell" in out or "sends Shift-Enter as Enter" in out
-            check(f"newline = {value} ({where}): warns only if Shift-Enter can't be told apart",
-                  warned == (value == "shift_enter" and not kitty), out)
-            for name, want in expected.items():
-                got = newline_case(t, keys[kitty][name])
-                check(f"newline = {value} ({where}): {name} {'inserts a newline' if want == 'newline' else 'runs the line'}",
-                      got == want, got)
-            ok, out = t.run("33 + 1")
-            check(f"newline = {value} ({where}): Enter runs the line", ok and "[1] 34" in out, out)
-            t.quit()
+    for value, kitty, banner, expected in cases:
+        where = "kitty protocol" if kitty else "console API" if WINDOWS else "no kitty protocol"
+        t = Term(settings={**SETTINGS, "editing.newline": value}, kitty=kitty)
+        ok = t.expect("Ctrl-D quits", READY, TOP, timeout=60)
+        out = ANSI.sub("", t.raw)
+        check(f"newline = {value} ({where}): banner names {banner}", ok and f"{banner} newline" in out, out)
+        warned = "can't tell" in out or "sends Shift-Enter as Enter" in out
+        check(f"newline = {value} ({where}): warns only if Shift-Enter can't be told apart",
+              warned == (value == "shift_enter" and not kitty and not WINDOWS), out)
+        for name, want in expected.items():
+            got = newline_case(t, keys[kitty][name])
+            check(f"newline = {value} ({where}): {name} {'inserts a newline' if want == 'newline' else 'runs the line'}",
+                  got == want, got)
+        ok, out = t.run("33 + 1")
+        check(f"newline = {value} ({where}): Enter runs the line", ok and "[1] 34" in out, out)
+        t.quit()
+
+
+def non_bmp_input():
+    """Characters outside the BMP: on Windows, ConPTY hands them over as two
+    UTF-16 key events (a surrogate pair) that must become one character."""
+    t = Term()
+    t.expect(READY, TOP, timeout=60)
+    t.raw = ""
+    ok, out = t.run('x <- "a😀b😀"; cat("cps:", utf8ToInt(x), "\\n")')
+    check("non-BMP input (surrogate pair) arrives as one character",
+          ok and "cps: 97 128512 98 128512" in out, out[-300:])
+    ok, out = t.run('cat("echo:", x, "\\n")')
+    check("non-BMP input prints back intact", ok and "echo: a😀b😀" in out, out[-300:])
+    t.quit()
+
+
+def password_prompt():
+    """A password prompt (R's `askpass` option, as git2r, gert and
+    rstudioapi::askForPassword() use it): the typed value isn't echoed and
+    reaches R."""
+    t = Term()
+    t.expect(READY, TOP, timeout=60)
+    t.raw = ""
+    t.send('pw <- tryCatch(getOption("askpass")(paste0("Sec", "ret: ")), error = function(e) paste("ERR", conditionMessage(e)))\r')
+    t.expect(r"Secret: |" + READY, timeout=30)
+    out = ANSI.sub("", t.raw)
+    if "Secret: " not in out:
+        t.expect(TOP, timeout=5)
+        _, msg = t.run('cat(pw, "\\n")')
+        if "not supported in the terminal console" in msg:
+            # ark asks the frontend for passwords with a `ask_for_password` UI
+            # comm request, which the console declines; ark's own input
+            # requests are never `password: true`, so `read_password` can't be
+            # reached from R yet.
+            xfail("password prompt: input not echoed and reaches R",
+                  "the console declines ark's ask_for_password request (betteR#60)")
+        else:
+            check("password prompt shown", False, out + msg)
+        t.quit()
+        return
+    t.raw = ""
+    t.send("hunter2\r")
+    ok = t.expect(READY, TOP, timeout=20)
+    check("password prompt: typed value not echoed", ok and "hunter2" not in ANSI.sub("", t.raw), t.raw[-300:])
+    ok, out = t.run('cat("pw:", identical(pw, "hunter2"), "\\n")')
+    check("password prompt: value reaches R", ok and "pw: TRUE" in out, out)
+    t.quit()
+
+
+def kitty_plots():
+    """Inline plots with the kitty graphics protocol, detected from kitty's TERM_PROGRAM."""
+    t = Term(env={"TERM_PROGRAM": "kitty", "TMUX": "", "BETTER_INLINE_IMAGES": "", "LC_TERMINAL": "",
+                  "WT_SESSION": ""}, settings={**SETTINGS, "startup.inline_plots": "auto"})
+    t.expect(READY, TOP, timeout=60)
+    t.raw = ""
+    ok, out = t.run("plot(1:3)")
+    first = t.raw.find("\x1b_Ga=T,f=100,")
+    last = t.raw.rfind("\x1b_Gm=0;")
+    check("plot drawn inline (kitty graphics protocol)",
+          ok and first >= 0 and (last > first or "\x1b_Ga=T,f=100,m=0;" in t.raw)
+          and "\x1b\\" in t.raw[max(first, last):] and "\x1b]1337;" not in t.raw, out[-200:])
+    t.quit()
 
 
 SECTIONS = [
@@ -1342,6 +1423,9 @@ SECTIONS = [
     delay_ms_1000,
     delay_ms_300,
     newline_setting,
+    non_bmp_input,
+    password_prompt,
+    kitty_plots,
 ]
 
 
