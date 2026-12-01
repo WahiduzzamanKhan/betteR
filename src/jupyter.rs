@@ -301,7 +301,7 @@ impl KernelClient {
         if n == 0 {
             return Ok(None);
         }
-        let ready = items.iter().position(|i| i.is_readable());
+        let ready = items.iter().position(zmq::PollItem::is_readable);
         drop(items);
         match ready {
             Some(i) => Ok(recv_decoded(self.socket(channels[i]), self.key.as_deref())?.map(|msg| (channels[i], msg))),

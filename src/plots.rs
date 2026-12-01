@@ -497,7 +497,9 @@ impl CommRelay {
                 // A hint with no reply: if the send fails the kernel is gone,
                 // and the IDE sends the size again on its next resize.
                 Some("plot_settings") => {
-                    if let Some(ui) = self.state().ui_comm.clone() {
+                    // Bound first, so the state lock isn't held across the send.
+                    let ui = self.state().ui_comm.clone();
+                    if let Some(ui) = ui {
                         let _ = client.comm_msg(
                             &ui,
                             json!({

@@ -539,6 +539,7 @@ impl Config {
 
     /// `--print-config`: every setting, its value and where it came from.
     pub fn describe(&self) -> String {
+        use fmt::Write as _;
         let mut out = match &self.path {
             Some(p) if p.is_file() => format!("# {}\n", p.display()),
             Some(p) => format!("# {} (not found)\n", p.display()),
@@ -548,7 +549,7 @@ impl Config {
             KEYS.iter().zip(&self.values).map(|(k, (v, s))| (format!("{} = {v}", k.name), s)).collect();
         let width = lines.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0);
         for (line, source) in lines {
-            out.push_str(&format!("{line:width$}  # {source}\n"));
+            let _ = writeln!(out, "{line:width$}  # {source}");
         }
         out
     }

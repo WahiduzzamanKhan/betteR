@@ -335,7 +335,7 @@ impl<M: Menu> CompletionMenu<M> {
     }
 
     /// Fetches help for the selected suggestion if it has none yet.
-    fn fetch_selected_help(&mut self, editor: &Editor) {
+    fn fetch_selected_help(&self, editor: &Editor) {
         let Some(selected) = self.selected.filter(|&i| i < self.inner.get_values().len()) else {
             return;
         };
