@@ -172,25 +172,14 @@ pub enum Mode {
 
 pub struct Repl {
     client: Arc<Mutex<KernelClient>>,
-    editor: Option<Reedline>,
-    input_editor: Option<Reedline>,
+    /// The line editors; `None` in piped mode.
+    editors: Option<Editors>,
     prompt: RPrompt,
     origin: Origin,
     ui_comm: Option<String>,
     interrupted: Arc<AtomicBool>,
-    /// Text written since the last newline, so input prompts can continue it.
-    partial_line: String,
-    /// `partial_line` was written to stderr (piped mode), so a newline closing
-    /// it goes there too.
-    partial_on_stderr: bool,
-    /// Standard input is a terminal. Otherwise this is a batch run: R's
-    /// stderr, errors and notes go to stderr, and nothing is asked or opened.
-    mode: Mode,
-    /// Paint stdout / stderr: only when it is a terminal and `NO_COLOR` is unset.
-    color_out: bool,
-    color_err: bool,
-    /// Stdout's reader has gone away (`better < s.R | head`); the script stops.
-    pipe_closed: bool,
+    /// Where output goes, and what is on the terminal.
+    screen: Screen,
     width: u16,
     ide: Option<Arc<Ide>>,
     dap_comm: Option<String>,
@@ -204,28 +193,75 @@ pub struct Repl {
     /// it isn't relayed to the IDE twice.
     idle_inbox: Arc<Mutex<VecDeque<(Message, bool)>>>,
     queue: VecDeque<Queued>,
-    /// We yielded mid-edit, so the prompt line is still drawn.
-    prompt_on_screen: bool,
-    /// Something was printed over that prompt since, so the editor must draw
-    /// a new one (see `new_prompt_after_output`).
-    prompt_overwritten: bool,
     /// Advanced whenever R may have changed what's defined, so the line
     /// editor asks ark again instead of reusing an earlier answer.
     generation: Generation,
-    /// What the line editor is built with, to build it again.
-    completion: CompletionBackend,
-    kitty: bool,
     echo_highlighter: RHighlighter,
     /// The running code was typed here (not sent by the IDE), so a debugger
     /// stop it causes should leave keyboard focus in the console.
     running_typed_input: bool,
     plots: Arc<CommRelay>,
     image_protocol: Option<ImageProtocol>,
+    settings: Config,
+}
+
+/// Interactive mode's line editors.
+struct Editors {
+    factory: EditorFactory,
+    /// The prompt's editor. `None` only while `new_prompt_after_output`
+    /// replaces it.
+    line: Option<Reedline>,
+    /// For `readline()`-style input requests.
+    input: Reedline,
+}
+
+/// What the prompt's line editor is built with, to build it again (see
+/// `new_prompt_after_output`).
+struct EditorFactory {
+    settings: Config,
+    client: Arc<Mutex<KernelClient>>,
+    completion: CompletionBackend,
+    /// The terminal supports the kitty keyboard protocol (asked once at startup).
+    kitty: bool,
+    /// Running inside the IDE.
+    hosted: bool,
+    generation: Generation,
+    wake: Arc<AtomicBool>,
+}
+
+/// The console's output to the terminal (or to stdout and stderr in piped
+/// mode): the line being written, R's held debugger lines, and the prompt
+/// left on screen after yielding mid-edit, which output has to erase first.
+struct Screen {
+    /// Standard input is a terminal. Otherwise this is a batch run: R's
+    /// stderr, errors and notes go to stderr, and nothing is asked or opened.
+    mode: Mode,
+    /// Paint stdout / stderr: only when it is a terminal and `NO_COLOR` is unset.
+    color_out: bool,
+    color_err: bool,
+    /// Text written since the last newline, so input prompts can continue it.
+    partial_line: String,
+    /// `partial_line` was written to stderr (piped mode), so a newline closing
+    /// it goes there too.
+    partial_on_stderr: bool,
+    /// Stdout's reader has gone away (`better < s.R | head`); the script stops.
+    pipe_closed: bool,
     /// Output starting with one of R's debugger lines (`Called from:`, `debug
     /// at`, ...), held until the prompt shows whether R really stopped in
     /// the browser, and since when.
     held_debug: DebugHold,
-    settings: Config,
+    /// We yielded mid-edit, so this prompt is still drawn.
+    drawn_prompt: Option<DrawnPrompt>,
+    /// Something was printed over that prompt since, so the editor must draw
+    /// a new one (see `new_prompt_after_output`).
+    prompt_overwritten: bool,
+}
+
+/// A prompt as the line editor left it drawn when it yielded.
+struct DrawnPrompt {
+    prompt: RPrompt,
+    buffer: String,
+    cursor: usize,
 }
 
 /// How R introduces the lines it prints when the browser stops (`debugging
@@ -413,10 +449,15 @@ impl Repl {
         interrupted: Arc<AtomicBool>,
         ide: Option<(u16, String)>,
     ) -> Result<Self> {
+        let wake = Arc::new(AtomicBool::new(false));
+        let ide = match ide {
+            Some((port, token)) => Some(Ide::connect(port, &token, wake.clone())?),
+            None => None,
+        };
+        let plots = Arc::new(CommRelay::new(ide.clone()));
         let mut repl = Self {
             client: Arc::new(Mutex::new(client)),
-            editor: None,
-            input_editor: None,
+            editors: None,
             prompt: RPrompt {
                 input: "> ".into(),
                 continuation: "+ ".into(),
@@ -424,39 +465,29 @@ impl Repl {
             origin,
             ui_comm: None,
             interrupted,
-            partial_line: String::new(),
-            partial_on_stderr: false,
-            mode,
-            color_out: wants_color(&std::io::stdout()),
-            color_err: wants_color(&std::io::stderr()),
-            pipe_closed: false,
+            screen: Screen::new(mode),
             width: terminal_width(),
-            ide: None,
+            ide,
             dap_comm: None,
             lsp_comm: None,
-            wake: Arc::new(AtomicBool::new(false)),
+            wake,
             idle_inbox: Arc::new(Mutex::new(VecDeque::new())),
             queue: VecDeque::new(),
-            prompt_on_screen: false,
-            prompt_overwritten: false,
             generation: Generation::default(),
-            completion: CompletionBackend::None,
-            kitty: false,
             echo_highlighter: RHighlighter::new(),
             running_typed_input: false,
-            plots: Arc::new(CommRelay::new(None)),
+            plots,
             // Escapes drawn into a file or pipe would corrupt it.
             image_protocol: if std::io::stdout().is_terminal() { detect_image_protocol(settings.inline_plots()) } else { None },
-            held_debug: DebugHold::default(),
             settings,
         };
-        let (info, backend) = match repl.connect_session(ide) {
+        let (info, backend) = match repl.connect_session() {
             Ok(started) => started,
             Err(err) => {
                 // Ctrl-C: a session we started ends as `q()` would, rather
                 // than being killed; an attached one is left running.
                 if err.is::<StartupInterrupted>() {
-                    repl.finish_line();
+                    repl.screen.finish_line();
                     repl.shutdown();
                 }
                 return Err(err);
@@ -489,10 +520,18 @@ impl Repl {
                 println!("{}", dim.paint(format!("{complete} · {newline} newline · Ctrl-C interrupts · Ctrl-D quits")));
             }
             repl.replay_startup_output();
-            (repl.completion, repl.kitty) = (backend, kitty);
-            repl.editor = Some(repl.build_editor()?);
+            let factory = EditorFactory {
+                settings: repl.settings.clone(),
+                client: repl.client.clone(),
+                completion: backend,
+                kitty,
+                hosted,
+                generation: repl.generation.clone(),
+                wake: repl.wake.clone(),
+            };
+            let line = factory.build()?;
+            repl.editors = Some(Editors { factory, line: Some(line), input: Reedline::create() });
             repl.spawn_idle_pump();
-            repl.input_editor = Some(Reedline::create());
         }
         Ok(repl)
     }
@@ -500,16 +539,13 @@ impl Repl {
     /// Waits for the session to be ready, then opens the comms the console
     /// uses. Returns the kernel's `kernel_info` and how to complete. Ctrl-C
     /// fails it with [`StartupInterrupted`].
-    fn connect_session(&mut self, ide: Option<(u16, String)>) -> Result<(Value, CompletionBackend)> {
+    fn connect_session(&mut self) -> Result<(Value, CompletionBackend)> {
         let mut waiting = Waiting { since: Instant::now(), noted: false };
         let info = self.wait_ready(&mut waiting)?;
         self.open_ui_comm(&mut waiting)?;
         self.run_silently(SHOW_DEBUG_LINES)?;
 
-        if let Some((port, token)) = ide {
-            let ide = Ide::connect(port, &token, self.wake.clone())?;
-            self.ide = Some(ide.clone());
-            self.plots = Arc::new(CommRelay::new(Some(ide.clone())));
+        if let Some(ide) = self.ide.clone() {
             // Like completion below: the console works without it.
             if let Err(err) = self.open_debugger(&ide) {
                 if err.is::<StartupInterrupted>() {
@@ -565,16 +601,15 @@ impl Repl {
         };
         for (stream, text) in crate::startup::read(connection_file) {
             let style = (stream == "stderr").then(|| Color::LightRed.normal());
-            self.write(&text, style);
+            self.screen.write(&text, style);
         }
-        self.finish_line();
+        self.screen.finish_line();
     }
+}
 
-    /// Builds a line editor from `self`'s settings, completion backend and
-    /// kitty flag (whether the terminal supports the kitty keyboard protocol,
-    /// asked once at startup). Also builds the fresh editor of
-    /// `new_prompt_after_output`.
-    fn build_editor(&self) -> Result<Reedline> {
+impl EditorFactory {
+    /// Builds a line editor for the prompt.
+    fn build(&self) -> Result<Reedline> {
         let (backend, kitty) = (self.completion.clone(), self.kitty);
         let settings = &self.settings;
         let mut keybindings = default_emacs_keybindings();
@@ -606,7 +641,7 @@ impl Repl {
         // Only the `editing.newline` key inserts a newline; Shift-Enter and
         // Alt-Enter otherwise act as Enter. Hosted, the IDE binds the chosen
         // key itself and sends Alt-Enter's ESC CR for it.
-        let hosted = self.ide.is_some();
+        let hosted = self.hosted;
         let (key, _) = newline_key(settings.newline(), kitty, hosted);
         for (modifiers, this) in [(KeyModifiers::SHIFT, NewlineKey::Shift), (KeyModifiers::ALT, NewlineKey::Alt)] {
             let event = if this == key || (hosted && this == NewlineKey::Alt) {
@@ -685,7 +720,9 @@ impl Repl {
         }
         Ok(editor)
     }
+}
 
+impl Repl {
     /// Waits for the kernel to answer `kernel_info`. One we started answers
     /// once R has initialized, before the profiles run, so it gets a minute.
     /// One we attach to may be busy with other code for any length of time,
@@ -810,9 +847,9 @@ impl Repl {
             Origin::Spawned(_) => "waiting for R to start (.Rprofile)... Ctrl-C gives up",
             Origin::Attached(_) => "waiting for R (.Rprofile, or code it's already running)... Ctrl-C gives up",
         };
-        self.finish_line();
-        self.write(what, Some(Color::DarkGray.normal()));
-        self.finish_line();
+        self.screen.finish_line();
+        self.screen.write(what, Some(Color::DarkGray.normal()));
+        self.screen.finish_line();
     }
 
     /// While the editor waits, a background thread moves IOPub traffic into
@@ -896,7 +933,7 @@ impl Repl {
         // Shut down even after an error, so R runs `.Last` and a crash's kept
         // log is mentioned.
         let result = self.run_loop();
-        self.finish_line();
+        self.screen.finish_line();
         let code = self.shutdown();
         result.map(|()| if matches!(self.origin, Origin::Attached(_)) { 0 } else { code })
     }
@@ -918,7 +955,7 @@ impl Repl {
                 continue;
             }
             self.sync_width();
-            self.finish_line();
+            self.screen.finish_line();
             if self.kernel_gone() {
                 break;
             }
@@ -926,13 +963,17 @@ impl Repl {
             // After a yield, the partially typed buffer is kept (by reedline,
             // or carried over to the new editor).
             self.new_prompt_after_output()?;
-            let Some(editor) = self.editor.as_mut() else {
+            let Some(editor) = self.editors.as_mut().and_then(|e| e.line.as_mut()) else {
                 bail!("the interactive console has no line editor");
             };
             let signal = editor.read_line(&prompt)?;
             // Only a yield leaves the prompt drawn; after Enter, Ctrl-C or
             // Ctrl-D, output goes below it and mustn't erase it.
-            self.prompt_on_screen = matches!(signal, Signal::ExternalBreak(_));
+            self.screen.drawn_prompt = matches!(signal, Signal::ExternalBreak(_)).then(|| DrawnPrompt {
+                prompt: prompt.clone(),
+                buffer: editor.current_buffer_contents().to_string(),
+                cursor: editor.current_insertion_point(),
+            });
             match signal {
                 Signal::Success(code) => {
                     // An empty line is meaningful in the debugger (it steps).
@@ -962,10 +1003,10 @@ impl Repl {
         let n = self.queue.len();
         self.queue.clear();
         if n > 0 {
-            self.finish_line();
+            self.screen.finish_line();
             let noun = if n == 1 { "command" } else { "commands" };
-            self.write(&format!("[{n} queued {noun} discarded]"), Some(Color::DarkGray.normal()));
-            self.finish_line();
+            self.screen.write(&format!("[{n} queued {noun} discarded]"), Some(Color::DarkGray.normal()));
+            self.screen.finish_line();
         }
         Ok(())
     }
@@ -978,17 +1019,17 @@ impl Repl {
         self.wake.store(false, Ordering::SeqCst);
         self.drain_iopub()?;
         // Another client's code: its prompt has arrived along with its output.
-        self.release_debug(self.prompt.is_browser());
+        self.screen.release_debug(self.prompt.is_browser());
         let events = self.ide.as_ref().map(|ide| ide.take_events()).unwrap_or_default();
         for event in events {
             if event["type"] == "incompatible" {
                 // The IDE speaks another protocol version and has closed the
                 // channel; the console itself keeps working.
                 let text = event["message"].as_str().unwrap_or("The IDE can't use this version of better.");
-                self.clear_prompt();
-                self.finish_line();
-                self.write(text, Some(Color::Red.normal()));
-                self.finish_line();
+                self.screen.clear_prompt();
+                self.screen.finish_line();
+                self.screen.write(text, Some(Color::Red.normal()));
+                self.screen.finish_line();
             } else if event["type"] == "execute"
                 && let Some(code) = event["code"].as_str()
             {
@@ -1004,8 +1045,8 @@ impl Repl {
 
     /// Shows queued code after the prompt, highlighted, as if it were typed.
     fn echo(&mut self, code: &str) {
-        self.clear_prompt();
-        self.finish_line();
+        self.screen.clear_prompt();
+        self.screen.finish_line();
         let prompt_style = if self.prompt.is_browser() { Color::Yellow } else { Color::Blue }.normal();
         let cont_style = Color::DarkGray.normal();
         let mut out = prompt_style.paint(&self.prompt.input).to_string();
@@ -1024,8 +1065,8 @@ impl Repl {
 
     /// Draws a plot inline if the terminal can show images.
     fn show_image(&mut self, png_base64: &str) {
-        self.clear_prompt();
-        self.finish_line();
+        self.screen.clear_prompt();
+        self.screen.finish_line();
         match self.image_protocol {
             Some(protocol) => match inline_image(protocol, png_base64) {
                 Ok(seq) => {
@@ -1033,14 +1074,14 @@ impl Repl {
                     let _ = std::io::stdout().flush();
                 },
                 Err(err) => {
-                    self.write(&format!("[plot: can't draw it: {err}]"), Some(Color::DarkGray.normal()));
-                    self.finish_line();
+                    self.screen.write(&format!("[plot: can't draw it: {err}]"), Some(Color::DarkGray.normal()));
+                    self.screen.finish_line();
                 },
             },
             None => {
                 let hint = crate::plots::no_image_hint();
-                self.write(hint, Some(Color::DarkGray.normal()));
-                self.finish_line();
+                self.screen.write(hint, Some(Color::DarkGray.normal()));
+                self.screen.finish_line();
             },
         }
     }
@@ -1050,52 +1091,29 @@ impl Repl {
     fn open_externally(&mut self, target: &str, title: &str) {
         if !self.interactive() {
             // A batch run has no one to look at it, and a server could block it.
-            self.clear_prompt();
-            self.finish_line();
-            self.write(&format!("[{title}: not opened in a non-interactive run: {target}]"), Some(Color::DarkGray.normal()));
-            return self.finish_line();
+            self.screen.clear_prompt();
+            self.screen.finish_line();
+            self.screen.write(&format!("[{title}: not opened in a non-interactive run: {target}]"), Some(Color::DarkGray.normal()));
+            return self.screen.finish_line();
         }
         let from_browser = std::env::var("BROWSER")
             .ok()
             .is_some_and(|b| browser_commands(&b, target).into_iter().any(|(program, args)| launch(&program, &args)));
         let ok = from_browser || open_with_system(target);
-        self.clear_prompt();
-        self.finish_line();
+        self.screen.clear_prompt();
+        self.screen.finish_line();
         let note = if ok {
             format!("[{title}: opened in your browser]")
         } else {
             format!("[{title}: open {target}]")
         };
-        self.write(&note, Some(Color::DarkGray.normal()));
-        self.finish_line();
+        self.screen.write(&note, Some(Color::DarkGray.normal()));
+        self.screen.finish_line();
     }
 
     fn remember(&mut self, code: &str) {
-        if let Some(editor) = self.editor.as_mut() {
+        if let Some(editor) = self.editors.as_mut().and_then(|e| e.line.as_mut()) {
             let _ = editor.history_mut().save(HistoryItem::from_command_line(code));
-        }
-    }
-
-    /// Erases the prompt left on screen after yielding mid-edit: every row of
-    /// the buffer, and the menu and signature line below it. reedline leaves
-    /// the cursor on the row of the insertion point, so go up to the first row
-    /// of the prompt, then clear to the end of the screen.
-    fn clear_prompt(&mut self) {
-        if std::mem::take(&mut self.prompt_on_screen) {
-            let up = self.editor.as_ref().map_or(0, |editor| {
-                rows_above_cursor(
-                    &self.prompt.input,
-                    &self.prompt.continuation,
-                    editor.current_buffer_contents(),
-                    editor.current_insertion_point(),
-                    terminal_width(),
-                )
-            });
-            if up > 0 {
-                print!("\x1b[{up}A");
-            }
-            print!("\r\x1b[J");
-            self.prompt_overwritten = true;
         }
     }
 
@@ -1106,19 +1124,20 @@ impl Repl {
     /// to forget the old rows, so a fresh editor (with the same history and
     /// typed input) starts a new prompt below what was printed.
     fn new_prompt_after_output(&mut self) -> Result<()> {
-        if !std::mem::take(&mut self.prompt_overwritten) {
+        if !std::mem::take(&mut self.screen.prompt_overwritten) {
             return Ok(());
         }
-        let Some(old) = self.editor.take() else { return Ok(()) };
+        let Some(editors) = self.editors.as_mut() else { return Ok(()) };
+        let Some(old) = editors.line.take() else { return Ok(()) };
         let (buffer, cursor) = (old.current_buffer_contents().to_string(), old.current_insertion_point());
         // Dropped first, so its history is written out for the new one to read.
         drop(old);
-        let mut editor = self.build_editor()?;
+        let mut editor = editors.factory.build()?;
         editor.run_edit_commands(&[
             EditCommand::InsertString(buffer),
             EditCommand::MoveToPosition { position: cursor, select: false },
         ]);
-        self.editor = Some(editor);
+        editors.line = Some(editor);
         Ok(())
     }
 
@@ -1129,9 +1148,9 @@ impl Repl {
     /// error, or 0.
     pub fn run_script(&mut self, code: &str) -> Result<i32> {
         let result = self.execute_all(code, None, false);
-        self.finish_line();
+        self.screen.finish_line();
         let session = self.shutdown();
-        if self.pipe_closed {
+        if self.screen.pipe_closed {
             // Quiet and successful, as for any filter whose reader left.
             return Ok(0);
         }
@@ -1191,14 +1210,14 @@ impl Repl {
             if self.kernel_gone_with(&client) {
                 return Ok(Outcome::KernelGone);
             }
-            if self.pipe_closed {
+            if self.screen.pipe_closed {
                 // Nobody reads the output any more: stop R's code, and let the
                 // caller shut down gracefully.
                 client.send(Channel::Control, "interrupt_request", json!({}))?;
                 return Ok(Outcome::Done { error: false, interrupted: true });
             }
-            if self.held_debug.expired(Instant::now()) {
-                self.release_debug(false);
+            if self.screen.held_debug.expired(Instant::now()) {
+                self.screen.release_debug(false);
             }
             let channels = [Channel::Iopub, Channel::Stdin, Channel::Shell, Channel::Control];
             let Some((channel, msg)) = client.poll(&channels, Duration::from_millis(100))? else {
@@ -1218,7 +1237,7 @@ impl Repl {
         }
         self.generation.advance();
         // The prompt R stopped at (from the UI comm) settles any held debugger lines.
-        self.release_debug(self.prompt.is_browser());
+        self.screen.release_debug(self.prompt.is_browser());
         let error = reply.is_some_and(|r| r["status"] != "ok");
         Ok(Outcome::Done { error, interrupted })
     }
@@ -1239,10 +1258,10 @@ impl Repl {
             PlotEvent::Image(png) => return self.show_image(&png),
             PlotEvent::Open { target, title } => return self.open_externally(&target, &title),
             PlotEvent::Note(note) => {
-                self.clear_prompt();
-                self.finish_line();
-                self.write(note, Some(Color::DarkGray.normal()));
-                return self.finish_line();
+                self.screen.clear_prompt();
+                self.screen.finish_line();
+                self.screen.write(note, Some(Color::DarkGray.normal()));
+                return self.screen.finish_line();
             },
         }
         let c = &msg.content;
@@ -1250,9 +1269,9 @@ impl Repl {
             "stream" => {
                 let text = c["text"].as_str().unwrap_or_default();
                 if c["name"] == "stderr" {
-                    self.write(text, Some(Color::LightRed.normal()));
+                    self.screen.write(text, Some(Color::LightRed.normal()));
                 } else {
-                    self.write_stdout(text);
+                    self.screen.write_stdout(text);
                 }
             },
             "execute_result" | "display_data" => {
@@ -1260,24 +1279,24 @@ impl Repl {
                 if let Some(png) = data["image/png"].as_str() {
                     self.show_image(png);
                 } else if let Some(text) = data["text/plain"].as_str() {
-                    self.write(text, None);
+                    self.screen.write(text, None);
                 } else if let Some(mime) = data.as_object().and_then(|d| d.keys().next()) {
-                    self.write(&format!("[{mime} output: terminal rendering not implemented yet]"), Some(Color::DarkGray.normal()));
+                    self.screen.write(&format!("[{mime} output: terminal rendering not implemented yet]"), Some(Color::DarkGray.normal()));
                 }
-                self.finish_line();
+                self.screen.finish_line();
             },
             "error" => {
                 let traceback: Vec<&str> = c["traceback"]
                     .as_array()
                     .map(|t| t.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default();
-                self.finish_line();
+                self.screen.finish_line();
                 let evalue = c["evalue"].as_str().unwrap_or_default();
-                self.write(evalue, Some(Color::LightRed.normal()));
-                self.finish_line();
+                self.screen.write(evalue, Some(Color::LightRed.normal()));
+                self.screen.finish_line();
                 if traceback.len() > 1 {
-                    self.write(&traceback.join("\n"), Some(Color::DarkGray.normal()));
-                    self.finish_line();
+                    self.screen.write(&traceback.join("\n"), Some(Color::DarkGray.normal()));
+                    self.screen.finish_line();
                 }
             },
             "comm_msg" if is_comm(self.dap_comm.as_deref(), msg) => {
@@ -1317,9 +1336,9 @@ impl Repl {
                     },
                     Some("show_message") => {
                         let text = data["params"]["message"].as_str().unwrap_or_default();
-                        self.finish_line();
-                        self.write(text, Some(Color::Cyan.normal()));
-                        self.finish_line();
+                        self.screen.finish_line();
+                        self.screen.write(text, Some(Color::Cyan.normal()));
+                        self.screen.finish_line();
                     },
                     _ => {},
                 }
@@ -1332,22 +1351,22 @@ impl Repl {
     fn handle_input_request(&mut self, client: &KernelClient, msg: &Message) -> Result<bool> {
         let prompt = msg.content["prompt"].as_str().unwrap_or_default();
         let password = msg.content["password"].as_bool().unwrap_or(false);
-        self.release_debug(false);
+        self.screen.release_debug(false);
         // Re-draw any partial output line (e.g. `cat("Name? ")`) as part of the prompt.
-        let full_prompt = format!("{}{}", std::mem::take(&mut self.partial_line), prompt);
+        let full_prompt = format!("{}{}", std::mem::take(&mut self.screen.partial_line), prompt);
         // Piped mode has no editor to redraw it: the prompt is output, and
         // is answered with an empty line.
         if !self.interactive() {
             if !full_prompt.is_empty() {
-                self.emit(&format!("{full_prompt}\n"), None);
+                self.screen.emit(&format!("{full_prompt}\n"), None);
             }
         } else if !full_prompt.is_empty() {
             print!("\r\x1b[2K");
         }
 
-        let value = match self.input_editor.as_mut() {
+        let value = match self.editors.as_mut() {
             Some(_) if password => read_password(&full_prompt)?,
-            Some(editor) => match editor.read_line(&InputPrompt(full_prompt))? {
+            Some(editors) => match editors.input.read_line(&InputPrompt(full_prompt))? {
                 Signal::Success(line) => Some(line),
                 Signal::CtrlD => Some(String::new()),
                 _ => None,
@@ -1418,93 +1437,18 @@ impl Repl {
         self.width = width;
         let Some(comm_id) = self.ui_comm.clone() else { return };
         let client = self.client.lock().unwrap();
-        let _ = client.send(
-            Channel::Shell,
-            "comm_msg",
+        let _ = client.comm_msg(
+            &comm_id,
             json!({
-                "comm_id": comm_id,
-                "data": {
-                    "jsonrpc": "2.0",
-                    "id": uuid::Uuid::new_v4().to_string(),
-                    "method": "call_method",
-                    "params": { "method": "setConsoleWidth", "params": [width] },
-                },
+                "id": uuid::Uuid::new_v4().to_string(),
+                "method": "call_method",
+                "params": { "method": "setConsoleWidth", "params": [width] },
             }),
         );
     }
 
-    fn write(&mut self, text: &str, style: Option<Style>) {
-        // Anything else printed after them means they weren't debugger lines:
-        // R prints those last, right before the browser prompt.
-        self.release_debug(false);
-        self.emit(text, style);
-    }
-
-    /// R's standard output. From a line that starts like a debugger line on,
-    /// it's held until the prompt shows what it was.
-    fn write_stdout(&mut self, text: &str) {
-        let now = self.partial_line.is_empty();
-        let out = self.held_debug.feed(text, now, Instant::now());
-        self.emit(&out, None);
-    }
-
-    /// Prints held output: dimmed, without ark's own stepping lines, if R
-    /// stopped in the browser (`at_browser`), otherwise as it came.
-    fn release_debug(&mut self, at_browser: bool) {
-        let Some(text) = self.held_debug.take() else {
-            return;
-        };
-        if at_browser {
-            self.emit(&shown_debug_lines(&text), Some(Color::DarkGray.normal()));
-        } else {
-            self.emit(&text, None);
-        }
-    }
-
-    fn emit(&mut self, text: &str, style: Option<Style>) {
-        if text.is_empty() {
-            return;
-        }
-        self.clear_prompt();
-        // In a batch run, what is styled (R's stderr, errors, messages, notes)
-        // is not output: it goes to stderr.
-        let to_err = !self.interactive() && style.is_some();
-        let painted = match style {
-            Some(style) if if to_err { self.color_err } else { self.color_out } => style.paint(text).to_string(),
-            _ => text.to_string(),
-        };
-        self.put(to_err, &painted);
-        self.partial_on_stderr = to_err;
-        match text.rfind('\n') {
-            Some(i) => self.partial_line = text[i + 1..].to_string(),
-            None => self.partial_line.push_str(text),
-        }
-    }
-
-    fn finish_line(&mut self) {
-        if !self.partial_line.is_empty() {
-            self.put(self.partial_on_stderr, "\n");
-            self.partial_line.clear();
-        }
-    }
-
-    /// Writes and flushes to stdout or stderr. A closed stdout (`| head`) is
-    /// noted in `pipe_closed` instead of panicking; other failures are ignored.
-    fn put(&mut self, to_err: bool, text: &str) {
-        let result = if to_err {
-            let mut out = std::io::stderr().lock();
-            write!(out, "{text}").and_then(|()| out.flush())
-        } else {
-            let mut out = std::io::stdout().lock();
-            write!(out, "{text}").and_then(|()| out.flush())
-        };
-        if !to_err && result.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) && !self.interactive() {
-            self.pipe_closed = true;
-        }
-    }
-
     fn interactive(&self) -> bool {
-        self.mode == Mode::Interactive
+        self.screen.interactive()
     }
 
     fn kernel_exited(&mut self) -> bool {
@@ -1587,6 +1531,117 @@ impl Repl {
                 eprintln!("{}", Color::LightRed.paint("The attached kernel stopped responding."));
                 1
             },
+        }
+    }
+}
+
+impl Screen {
+    fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            color_out: wants_color(&std::io::stdout()),
+            color_err: wants_color(&std::io::stderr()),
+            partial_line: String::new(),
+            partial_on_stderr: false,
+            pipe_closed: false,
+            held_debug: DebugHold::default(),
+            drawn_prompt: None,
+            prompt_overwritten: false,
+        }
+    }
+
+    fn interactive(&self) -> bool {
+        self.mode == Mode::Interactive
+    }
+
+    /// Erases the prompt left on screen after yielding mid-edit: every row of
+    /// the buffer, and the menu and signature line below it. reedline leaves
+    /// the cursor on the row of the insertion point, so go up to the first row
+    /// of the prompt, then clear to the end of the screen.
+    fn clear_prompt(&mut self) {
+        if let Some(drawn) = self.drawn_prompt.take() {
+            let up = rows_above_cursor(
+                &drawn.prompt.input,
+                &drawn.prompt.continuation,
+                &drawn.buffer,
+                drawn.cursor,
+                terminal_width(),
+            );
+            if up > 0 {
+                print!("\x1b[{up}A");
+            }
+            print!("\r\x1b[J");
+            self.prompt_overwritten = true;
+        }
+    }
+
+    fn write(&mut self, text: &str, style: Option<Style>) {
+        // Anything else printed after them means they weren't debugger lines:
+        // R prints those last, right before the browser prompt.
+        self.release_debug(false);
+        self.emit(text, style);
+    }
+
+    /// R's standard output. From a line that starts like a debugger line on,
+    /// it's held until the prompt shows what it was.
+    fn write_stdout(&mut self, text: &str) {
+        let now = self.partial_line.is_empty();
+        let out = self.held_debug.feed(text, now, Instant::now());
+        self.emit(&out, None);
+    }
+
+    /// Prints held output: dimmed, without ark's own stepping lines, if R
+    /// stopped in the browser (`at_browser`), otherwise as it came.
+    fn release_debug(&mut self, at_browser: bool) {
+        let Some(text) = self.held_debug.take() else {
+            return;
+        };
+        if at_browser {
+            self.emit(&shown_debug_lines(&text), Some(Color::DarkGray.normal()));
+        } else {
+            self.emit(&text, None);
+        }
+    }
+
+    fn emit(&mut self, text: &str, style: Option<Style>) {
+        if text.is_empty() {
+            return;
+        }
+        self.clear_prompt();
+        // In a batch run, what is styled (R's stderr, errors, messages, notes)
+        // is not output: it goes to stderr.
+        let to_err = !self.interactive() && style.is_some();
+        let painted = match style {
+            Some(style) if if to_err { self.color_err } else { self.color_out } => style.paint(text).to_string(),
+            _ => text.to_string(),
+        };
+        self.put(to_err, &painted);
+        self.partial_on_stderr = to_err;
+        match text.rfind('\n') {
+            Some(i) => self.partial_line = text[i + 1..].to_string(),
+            None => self.partial_line.push_str(text),
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if !self.partial_line.is_empty() {
+            self.put(self.partial_on_stderr, "\n");
+            self.partial_line.clear();
+        }
+    }
+
+    /// Writes and flushes to stdout or stderr. A closed stdout (`| head`) is
+    /// noted in `pipe_closed` instead of panicking; other failures are ignored.
+    fn put(&mut self, to_err: bool, text: &str) {
+        let result = if to_err {
+            let mut out = std::io::stderr().lock();
+            write!(out, "{text}").and_then(|()| out.flush())
+        } else {
+            let mut out = std::io::stdout().lock();
+            write!(out, "{text}").and_then(|()| out.flush())
+        };
+        if !to_err && result.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) && !self.interactive() {
+            self.pipe_closed = true;
         }
     }
 }

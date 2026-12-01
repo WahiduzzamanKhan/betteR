@@ -157,20 +157,15 @@ impl CommRelay {
             return;
         }
         let (width, height) = plot_size(pixels);
-        let result = client.send(
-            Channel::Shell,
-            "comm_msg",
+        let result = client.comm_msg(
+            &ui,
             json!({
-                "comm_id": ui,
-                "data": {
-                    "jsonrpc": "2.0",
-                    "method": "did_change_plots_render_settings",
-                    "params": { "settings": {
-                        "size": { "width": width, "height": height },
-                        "pixel_ratio": 1.0,
-                        "format": "png",
-                    } },
-                },
+                "method": "did_change_plots_render_settings",
+                "params": { "settings": {
+                    "size": { "width": width, "height": height },
+                    "pixel_ratio": 1.0,
+                    "format": "png",
+                } },
             }),
         );
         // A failed send is tried again at the next call.
@@ -485,7 +480,6 @@ impl CommRelay {
                 },
                 Some("plot_render") => {
                     let data = json!({
-                        "jsonrpc": "2.0",
                         "id": req["id"].to_string(),
                         "method": "render",
                         "params": {
@@ -494,7 +488,7 @@ impl CommRelay {
                             "format": req["format"],
                         },
                     });
-                    match client.send(Channel::Shell, "comm_msg", json!({ "comm_id": comm_id, "data": data })) {
+                    match client.comm_msg(comm_id, data) {
                         Ok(msg_id) => {
                             self.add_pending(msg_id, ReplyKind::PlotRender, req["id"].clone());
                         },
@@ -510,20 +504,15 @@ impl CommRelay {
                 // and the IDE sends the size again on its next resize.
                 Some("plot_settings") => {
                     if let Some(ui) = self.state().ui_comm.clone() {
-                        let _ = client.send(
-                            Channel::Shell,
-                            "comm_msg",
+                        let _ = client.comm_msg(
+                            &ui,
                             json!({
-                                "comm_id": ui,
-                                "data": {
-                                    "jsonrpc": "2.0",
-                                    "method": "did_change_plots_render_settings",
-                                    "params": { "settings": {
-                                        "size": req["size"],
-                                        "pixel_ratio": req["pixel_ratio"],
-                                        "format": "png",
-                                    } },
-                                },
+                                "method": "did_change_plots_render_settings",
+                                "params": { "settings": {
+                                    "size": req["size"],
+                                    "pixel_ratio": req["pixel_ratio"],
+                                    "format": "png",
+                                } },
                             }),
                         );
                     }
@@ -536,13 +525,12 @@ impl CommRelay {
                         continue;
                     };
                     let data = json!({
-                        "jsonrpc": "2.0",
                         "id": req["id"].to_string(),
                         "method": "show_help_topic",
                         "params": { "topic": req["topic"] },
                     });
                     // A failed send is answered at once, so F1 doesn't wait out its timeout.
-                    match client.send(Channel::Shell, "comm_msg", json!({ "comm_id": help, "data": data })) {
+                    match client.comm_msg(&help, data) {
                         Ok(msg_id) => {
                             self.add_pending(msg_id, ReplyKind::HelpTopic, req["id"].clone());
                         },
@@ -571,11 +559,11 @@ impl CommRelay {
                         }));
                         continue;
                     };
-                    let mut data = json!({ "jsonrpc": "2.0", "id": req["id"].to_string(), "method": req["method"] });
+                    let mut data = json!({ "id": req["id"].to_string(), "method": req["method"] });
                     if !req["params"].is_null() {
                         data["params"] = req["params"].clone();
                     }
-                    match client.send(Channel::Shell, "comm_msg", json!({ "comm_id": comm, "data": data })) {
+                    match client.comm_msg(&comm, data) {
                         Ok(msg_id) => {
                             self.add_pending(msg_id, ReplyKind::CommRpc, req["id"].clone());
                         },

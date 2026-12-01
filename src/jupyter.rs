@@ -377,6 +377,14 @@ impl KernelClient {
         }
     }
 
+    /// Sends the JSON-RPC message `data` (a request or notification, without
+    /// its `"jsonrpc"` field, which is added) to the comm `comm_id`. Returns the
+    /// `comm_msg`'s message id, which ark's reply names as its parent.
+    pub fn comm_msg(&self, comm_id: &str, mut data: Value) -> Result<String> {
+        data["jsonrpc"] = json!("2.0");
+        self.send(Channel::Shell, "comm_msg", json!({ "comm_id": comm_id, "data": data }))
+    }
+
     pub fn open_comm(&self, target: &str, data: Value) -> Result<String> {
         let comm_id = uuid::Uuid::new_v4().to_string();
         self.send(
@@ -654,6 +662,20 @@ mod tests {
         assert!(client.poll(&[Channel::Shell], t).unwrap().is_none());
         let (_, msg) = client.poll(&[Channel::Shell], t).unwrap().unwrap();
         assert_eq!(msg.msg_type(), "kernel_info_reply");
+    }
+
+    #[test]
+    fn comm_msg_wraps_a_json_rpc_message_for_the_comm() {
+        let (ctx, shell, _iopub, info) = fake_sockets();
+        let client = KernelClient::connect(&info).unwrap();
+        let msg_id = client.comm_msg("c1", json!({ "id": "7", "method": "render" })).unwrap();
+        let frames = shell.recv_multipart(0).unwrap();
+        let delim = frames.iter().position(|f| f == DELIMITER).unwrap();
+        let header: Value = serde_json::from_slice(&frames[delim + 2]).unwrap();
+        let content: Value = serde_json::from_slice(&frames[delim + 5]).unwrap();
+        assert_eq!((header["msg_type"].as_str(), header["msg_id"].as_str()), (Some("comm_msg"), Some(msg_id.as_str())));
+        assert_eq!(content, json!({ "comm_id": "c1", "data": { "jsonrpc": "2.0", "id": "7", "method": "render" } }));
+        drop(ctx);
     }
 
     /// A kernel that answers a server comm's `comm_open` by publishing, until

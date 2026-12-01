@@ -14,6 +14,7 @@ mod lsp;
 mod plots;
 mod proxy;
 mod repl;
+mod rscan;
 mod startup;
 #[cfg(unix)]
 mod typeahead;

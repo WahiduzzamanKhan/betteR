@@ -17,7 +17,8 @@ use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
 
 use crate::help_box::{beside, help_from_markdown, render_box, visible_width, wrap, Help, Side, StyledText, BOX_FRAME};
-use crate::lsp::{ranked_suggestions, word_start, CompletionBackend};
+use crate::lsp::{ranked_suggestions, CompletionBackend};
+use crate::rscan::{self, is_ident, word_start, Bracket, Quote};
 
 pub const COMPLETION_MENU: &str = "completion_menu";
 
@@ -45,8 +46,9 @@ const SIGNATURE_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct CodeContext {
     /// Inside a string or a comment, where completions would be noise.
     pub in_string_or_comment: bool,
-    /// The quote of the string the cursor is in, if any.
-    pub open_quote: Option<char>,
+    /// What would end the string the cursor is in (its quote, or for a raw
+    /// string `)"` and the like), if any.
+    pub string_close: Option<String>,
     /// The innermost function call whose parentheses enclose the cursor.
     pub call: Option<Call>,
 }
@@ -61,50 +63,13 @@ pub struct Call {
     pub arg_name: Option<String>,
 }
 
-fn is_ident(c: char) -> bool {
-    c.is_alphanumeric() || c == '.' || c == '_'
-}
-
 /// Scans R code up to `pos`: strings, comments and bracket nesting.
 pub fn code_context(text: &str, pos: usize) -> CodeContext {
-    // (bracket, byte offset, argument index, start of the current argument)
-    let mut stack: Vec<(char, usize, usize, usize)> = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut comment = false;
-    let mut chars = text[..pos].char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if comment {
-            comment = c != '\n';
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == '\\' {
-                chars.next();
-            } else if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' | '`' => quote = Some(c),
-            '#' => comment = true,
-            '(' | '[' | '{' => stack.push((c, i, 0, i + 1)),
-            ')' | ']' | '}' => {
-                stack.pop();
-            },
-            ',' => {
-                if let Some(top) = stack.last_mut() {
-                    top.2 += 1;
-                    top.3 = i + 1;
-                }
-            },
-            _ => {},
-        }
-    }
+    let scan = rscan::scan(&text[..pos]);
     // Backticks quote names, not text: completing inside them is fine.
-    let in_string_or_comment = comment || matches!(quote, Some('"' | '\''));
-    let call = match stack.last() {
-        Some(&('(', open, arg_index, arg_start)) if !in_string_or_comment => {
+    let in_string_or_comment = scan.comment || scan.quote.as_ref().is_some_and(Quote::is_string);
+    let call = match scan.brackets.last() {
+        Some(&Bracket { open: '(', at: open, commas: arg_index, arg_start }) if !in_string_or_comment => {
             let before = text[..open].trim_end();
             let start = before
                 .char_indices()
@@ -127,47 +92,21 @@ pub fn code_context(text: &str, pos: usize) -> CodeContext {
         },
         _ => None,
     };
-    let open_quote = quote.filter(|q| *q != '`');
-    CodeContext { in_string_or_comment, open_quote, call }
+    let string_close = scan.quote.filter(Quote::is_string).map(|q| q.close());
+    CodeContext { in_string_or_comment, string_close, call }
 }
 
 /// `text` with whatever it leaves open (a string, brackets) closed at the end.
 pub fn close_brackets(text: &str) -> String {
-    let mut open: Vec<char> = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut comment = false;
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if comment {
-            comment = c != '\n';
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == '\\' {
-                chars.next();
-            } else if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' | '`' => quote = Some(c),
-            '#' => comment = true,
-            '(' => open.push(')'),
-            '[' => open.push(']'),
-            '{' => open.push('}'),
-            ')' | ']' | '}' if open.last() == Some(&c) => {
-                open.pop();
-            },
-            _ => {},
-        }
-    }
+    let scan = rscan::scan(text);
     let mut out = text.to_string();
-    if comment {
+    if scan.comment {
         out.push('\n');
     }
-    out.extend(quote);
-    out.extend(open.iter().rev());
+    if let Some(quote) = &scan.quote {
+        out.push_str(&quote.close());
+    }
+    out.extend(scan.brackets.iter().rev().map(Bracket::close));
     out
 }
 
@@ -787,9 +726,9 @@ impl LspCompleter {
             // Reedline passes the line only up to the cursor, so a string being
             // typed is unterminated, and ark offers no file paths for those.
             let closed;
-            let text = match code_context(line, pos).open_quote {
-                Some(quote) => {
-                    closed = format!("{line}{quote}");
+            let text = match code_context(line, pos).string_close {
+                Some(close) => {
+                    closed = format!("{line}{close}");
                     &closed
                 },
                 None => line,
@@ -1047,9 +986,11 @@ mod tests {
         assert!(code_context("paste(\"a, (b", 12).in_string_or_comment);
         assert!(code_context("f(x) # mean(", 12).in_string_or_comment);
         assert!(!code_context("`odd name`", 5).in_string_or_comment);
-        assert_eq!(code_context("read.csv('data/", 15).open_quote, Some('\''));
-        assert_eq!(code_context("`odd name", 9).open_quote, None);
-        assert_eq!(code_context("x <- \"a\" # \"", 12).open_quote, None);
+        assert_eq!(code_context("read.csv('data/", 15).string_close.as_deref(), Some("'"));
+        assert_eq!(code_context("read.csv(r\"(data/", 17).string_close.as_deref(), Some(")\""));
+        assert!(code_context("read.csv(r\"(data/", 17).in_string_or_comment);
+        assert_eq!(code_context("`odd name", 9).string_close, None);
+        assert_eq!(code_context("x <- \"a\" # \"", 12).string_close, None);
         assert_eq!(code_context("if (x", 5).call, None);
         assert_eq!(code_context("df[x, ", 6).call, None);
         assert_eq!(code_context("f(x == 1", 8).call.unwrap().arg_name, None);
@@ -1070,6 +1011,8 @@ mod tests {
         assert_eq!(close_brackets("f(x) # (oops"), "f(x) # (oops\n");
         assert_eq!(close_brackets("lapply(xs, function(x) {"), "lapply(xs, function(x) {})");
         assert_eq!(close_brackets("mean(x)"), "mean(x)");
+        // In a raw string `\` escapes nothing and `"` alone doesn't end it.
+        assert_eq!(close_brackets("f(r\"(a\\\""), "f(r\"(a\\\")\")");
     }
 
     #[test]

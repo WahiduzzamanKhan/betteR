@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
 
 use crate::ide::Ide;
+use crate::rscan::word_start;
 
 const DOC_URI: &str = "untitled:better-console";
 /// How long ark may take to answer `initialize`.
@@ -248,17 +249,6 @@ fn position_to_byte(text: &str, pos: &Value) -> Option<usize> {
     None
 }
 
-/// Start of the R identifier ending at `pos`.
-pub(crate) fn word_start(text: &str, pos: usize) -> usize {
-    let before = &text[..pos];
-    before
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| c.is_alphanumeric() || *c == '.' || *c == '_')
-        .last()
-        .map_or(pos, |(i, _)| i)
-}
-
 /// Converts LSP completion items into reedline suggestions, each with the item
 /// it came from: resolves the span to replace, filters by the typed prefix
 /// (LSP leaves filtering to clients), and orders by the server's `sortText`.
@@ -459,12 +449,6 @@ mod tests {
         );
         // Without packages, names stand alone.
         assert_eq!(to_suggestions("y$c", 3, &[json!({"label": "cyl"})])[0].display_override, None);
-    }
-
-    #[test]
-    fn dotted_identifiers_are_one_word() {
-        assert_eq!(word_start("x <- is.na", 10), 5);
-        assert_eq!(word_start("f(", 2), 2);
     }
 
     #[test]
