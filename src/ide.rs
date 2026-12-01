@@ -57,7 +57,7 @@ use serde_json::{json, Value};
 /// The version of this channel's messages; see the module doc.
 pub const PROTOCOL: u32 = 1;
 
-/// IDE requests relayed to ark's comms by [`crate::plots::PlotRelay::send_requests`].
+/// IDE requests relayed to ark's comms by [`crate::plots::CommRelay::relay_requests`].
 /// They're routed by this explicit list, not by name prefix, so a new message
 /// whose name happens to start with `plot_` or `comm_` doesn't land here by accident.
 const RELAY_REQUESTS: &[&str] = &["plot_render", "plot_settings", "plot_close", "help_topic", "comm_rpc", "comm_close"];

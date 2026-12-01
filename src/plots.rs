@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -59,50 +59,80 @@ pub enum PlotEvent {
     Note(&'static str),
 }
 
-pub struct PlotRelay {
-    ide: Option<Arc<Ide>>,
-    ui_comm: Mutex<Option<String>>,
-    help_comm: Mutex<Option<String>>,
-    variables_comm: Mutex<Option<String>>,
-    /// Jupyter `msg_id` of a help-topic lookup -> the IDE's request id.
-    pending_help: Mutex<HashMap<String, Value>>,
-    comms: Mutex<HashSet<String>>,
-    /// Jupyter `msg_id` of a render request -> the IDE's request id.
-    pending: Mutex<HashMap<String, Value>>,
-    /// Jupyter `msg_id` of a generic comm RPC (`comm_rpc`) -> the IDE's request id.
-    pending_rpc: Mutex<HashMap<String, Value>>,
-    /// Data explorer comms ark opened, which the IDE shows and addresses by id.
-    data_comms: Mutex<HashSet<String>>,
-    /// Standalone: comms to close, which the thread that owns the client
-    /// sends from [`PlotRelay::send_requests`].
-    pending_closes: Mutex<Vec<String>>,
-    /// Standalone with an inline image protocol: size new plots from the
-    /// terminal's pixel size (see [`PlotRelay::sync_terminal_size`]).
-    terminal_sized: AtomicBool,
-    /// The terminal size last sent to ark as the render size.
-    sent_pixels: Mutex<Option<(u32, u32)>>,
-    /// IDE requests not yet sent to ark, with when they were taken from the
-    /// channel (see [`PlotRelay::expire_requests`]).
-    waiting: Mutex<VecDeque<(Instant, Value)>>,
+/// What an IDE request's reply from ark is turned into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReplyKind {
+    /// A plot `render`: `plot_render_reply`.
+    PlotRender,
+    /// A help-topic lookup: `help_topic_reply`.
+    HelpTopic,
+    /// A generic comm RPC (`comm_rpc`): `comm_rpc_reply`.
+    CommRpc,
 }
 
-impl PlotRelay {
+/// How long a request sent to ark may wait for its reply. The IDE gave up on
+/// it long before; a reply that never comes (ark busy forever, comm gone)
+/// must not keep its entry for the life of the console.
+const PENDING_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct RelayState {
+    ui_comm: Option<String>,
+    help_comm: Option<String>,
+    variables_comm: Option<String>,
+    /// Plot comms ark opened.
+    plot_comms: HashSet<String>,
+    /// Data explorer comms ark opened, which the IDE shows and addresses by id.
+    data_comms: HashSet<String>,
+    /// Jupyter `msg_id` of a request sent to ark -> what the reply is, the
+    /// IDE's request id, and when it was sent (see [`CommRelay::expire_requests`]).
+    pending: HashMap<String, (ReplyKind, Value, Instant)>,
+    /// Standalone: comms to close, which the thread that owns the client
+    /// sends from [`CommRelay::relay_requests`].
+    pending_closes: Vec<String>,
+    /// The terminal size last sent to ark as the render size.
+    sent_pixels: Option<(u32, u32)>,
+    /// IDE requests not yet sent to ark, with when they were taken from the
+    /// channel (see [`CommRelay::expire_requests`]).
+    waiting: VecDeque<(Instant, Value)>,
+}
+
+/// Routes ark's comms (plots, help, UI, variables, data explorers, RPCs) to
+/// the IDE, or to the terminal when there is none, and the IDE's requests back.
+pub struct CommRelay {
+    ide: Option<Arc<Ide>>,
+    state: Mutex<RelayState>,
+    /// Standalone with an inline image protocol: size new plots from the
+    /// terminal's pixel size (see [`CommRelay::sync_terminal_size`]).
+    terminal_sized: AtomicBool,
+}
+
+impl CommRelay {
     pub fn new(ide: Option<Arc<Ide>>) -> Self {
         Self {
             ide,
-            ui_comm: Mutex::new(None),
-            help_comm: Mutex::new(None),
-            variables_comm: Mutex::new(None),
-            pending_help: Mutex::new(HashMap::new()),
-            comms: Mutex::new(HashSet::new()),
-            pending: Mutex::new(HashMap::new()),
-            pending_rpc: Mutex::new(HashMap::new()),
-            data_comms: Mutex::new(HashSet::new()),
-            pending_closes: Mutex::new(Vec::new()),
+            state: Mutex::new(RelayState::default()),
             terminal_sized: AtomicBool::new(false),
-            sent_pixels: Mutex::new(None),
-            waiting: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn state(&self) -> MutexGuard<'_, RelayState> {
+        self.state.lock().unwrap()
+    }
+
+    /// Removes and returns the IDE request id waiting on the reply `msg` (to
+    /// a request sent to ark as `kind`), if it is one.
+    fn take_pending(&self, msg: &Message, kind: ReplyKind) -> Option<Value> {
+        let parent = msg.parent_id()?;
+        let mut state = self.state();
+        match state.pending.get(parent) {
+            Some((k, ..)) if *k == kind => state.pending.remove(parent).map(|(_, id, _)| id),
+            _ => None,
+        }
+    }
+
+    fn add_pending(&self, msg_id: String, kind: ReplyKind, id: Value) {
+        self.state().pending.insert(msg_id, (kind, id, Instant::now()));
     }
 
     /// Turns on sizing of new plots from the terminal's pixel size.
@@ -122,9 +152,8 @@ impl PlotRelay {
             return;
         }
         let Some(pixels) = terminal_pixels() else { return };
-        let Some(ui) = self.ui_comm.lock().unwrap().clone() else { return };
-        let mut sent = self.sent_pixels.lock().unwrap();
-        if *sent == Some(pixels) {
+        let Some(ui) = self.state().ui_comm.clone() else { return };
+        if self.state().sent_pixels == Some(pixels) {
             return;
         }
         let (width, height) = plot_size(pixels);
@@ -146,7 +175,7 @@ impl PlotRelay {
         );
         // A failed send is tried again at the next call.
         if result.is_ok() {
-            *sent = Some(pixels);
+            self.state().sent_pixels = Some(pixels);
         }
     }
 
@@ -163,15 +192,15 @@ impl PlotRelay {
     }
 
     pub fn set_ui_comm(&self, comm_id: &str) {
-        *self.ui_comm.lock().unwrap() = Some(comm_id.to_string());
+        self.state().ui_comm = Some(comm_id.to_string());
     }
 
     pub fn set_help_comm(&self, comm_id: &str) {
-        *self.help_comm.lock().unwrap() = Some(comm_id.to_string());
+        self.state().help_comm = Some(comm_id.to_string());
     }
 
     pub fn set_variables_comm(&self, comm_id: &str) {
-        *self.variables_comm.lock().unwrap() = Some(comm_id.to_string());
+        self.state().variables_comm = Some(comm_id.to_string());
     }
 
     /// Records a new plot comm. Standalone, nothing but the latest plot is
@@ -179,22 +208,22 @@ impl PlotRelay {
     /// recording only when its comm closes. Hosted, the IDE's `plot_close`
     /// owns that.
     fn track_plot(&self, comm_id: &str) {
-        let mut comms = self.comms.lock().unwrap();
-        if self.ide().is_none() {
-            let mut pending = self.pending_closes.lock().unwrap();
-            pending.extend(comms.drain());
+        let standalone = self.ide().is_none();
+        let mut state = self.state();
+        if standalone {
+            let old: Vec<String> = state.plot_comms.drain().collect();
+            state.pending_closes.extend(old);
         }
-        comms.insert(comm_id.to_string());
+        state.plot_comms.insert(comm_id.to_string());
     }
 
     /// The comms still open at exit: the help and variables comms the console
     /// opened, and the plot and data explorer comms it relays.
     pub fn console_comms(&self) -> Vec<String> {
-        let help = self.help_comm.lock().unwrap().clone();
-        let variables = self.variables_comm.lock().unwrap().clone();
-        let mut ids: Vec<String> = help.into_iter().chain(variables).collect();
-        ids.extend(self.comms.lock().unwrap().iter().cloned());
-        ids.extend(self.data_comms.lock().unwrap().iter().cloned());
+        let state = self.state();
+        let mut ids: Vec<String> = state.help_comm.iter().chain(&state.variables_comm).cloned().collect();
+        ids.extend(state.plot_comms.iter().cloned());
+        ids.extend(state.data_comms.iter().cloned());
         ids
     }
 
@@ -207,15 +236,16 @@ impl PlotRelay {
         let c = &msg.content;
         let comm_id = c["comm_id"].as_str();
         let method = c["data"]["method"].as_str().unwrap_or_default();
-        let on = |comm: &Mutex<Option<String>>| comm_id.is_some() && comm.lock().unwrap().as_deref() == comm_id;
+        let state = self.state();
+        let on = |comm: &Option<String>| comm_id.is_some() && comm.as_deref() == comm_id;
         match msg.msg_type() {
             "comm_open" => c["target_name"] == PLOT_COMM_TARGET || c["target_name"] == DATA_EXPLORER_COMM_TARGET,
-            "comm_msg" if on(&self.ui_comm) => {
+            "comm_msg" if on(&state.ui_comm) => {
                 matches!(method, "show_html_file" | "show_url" | "open_with_system" | "show_message")
             },
-            "comm_msg" if on(&self.help_comm) => method == "show_help",
+            "comm_msg" if on(&state.help_comm) => method == "show_help",
             "comm_msg" => {
-                matches!(method, "update" | "show") && comm_id.is_some_and(|id| self.comms.lock().unwrap().contains(id))
+                matches!(method, "update" | "show") && comm_id.is_some_and(|id| state.plot_comms.contains(id))
             },
             _ => false,
         }
@@ -225,7 +255,7 @@ impl PlotRelay {
         let c = &msg.content;
         let comm_id = c["comm_id"].as_str().unwrap_or_default();
         if msg.msg_type() == "comm_msg"
-            && let Some(id) = msg.parent_id().and_then(|p| self.pending_rpc.lock().unwrap().remove(p))
+            && let Some(id) = self.take_pending(msg, ReplyKind::CommRpc)
         {
             if let Some(ide) = self.ide() {
                 ide.send(json!({
@@ -240,7 +270,7 @@ impl PlotRelay {
         match msg.msg_type() {
             // Environment explorer: `refresh` (full list) and `update` (diff)
             // after each execution, for the global env or the debug frame.
-            "comm_msg" if self.variables_comm.lock().unwrap().as_deref() == Some(comm_id) => {
+            "comm_msg" if self.state().variables_comm.as_deref() == Some(comm_id) => {
                 if let Some(ide) = self.ide() {
                     ide.send(json!({
                         "type": "variables_event",
@@ -250,15 +280,15 @@ impl PlotRelay {
                 }
                 PlotEvent::Handled
             },
-            "comm_msg" if self.ui_comm.lock().unwrap().as_deref() == Some(comm_id) => self.handle_ui(&c["data"]),
-            "comm_msg" if self.help_comm.lock().unwrap().as_deref() == Some(comm_id) => self.handle_help(msg),
+            "comm_msg" if self.state().ui_comm.as_deref() == Some(comm_id) => self.handle_ui(&c["data"]),
+            "comm_msg" if self.state().help_comm.as_deref() == Some(comm_id) => self.handle_help(msg),
             "comm_open" if c["target_name"] == PLOT_COMM_TARGET => {
                 self.track_plot(comm_id);
                 self.announce("plot_open", comm_id, &c["data"]["pre_render"])
             },
-            "comm_msg" if self.comms.lock().unwrap().contains(comm_id) => {
+            "comm_msg" if self.state().plot_comms.contains(comm_id) => {
                 let data = &c["data"];
-                let request = msg.parent_id().and_then(|p| self.pending.lock().unwrap().remove(p));
+                let request = self.take_pending(msg, ReplyKind::PlotRender);
                 if let (Some(id), Some(ide)) = (request, self.ide()) {
                     ide.send(json!({
                         "type": "plot_render_reply",
@@ -273,7 +303,7 @@ impl PlotRelay {
                     _ => PlotEvent::Handled,
                 }
             },
-            "comm_close" if self.comms.lock().unwrap().remove(comm_id) => {
+            "comm_close" if self.state().plot_comms.remove(comm_id) => {
                 if let Some(ide) = self.ide() {
                     ide.send(json!({ "type": "plot_close", "comm_id": comm_id }));
                 }
@@ -286,10 +316,10 @@ impl PlotRelay {
                 let Some(ide) = self.ide() else {
                     // Nobody can see this table; ark would keep it and
                     // recompute it after every execution.
-                    self.pending_closes.lock().unwrap().push(comm_id.to_string());
+                    self.state().pending_closes.push(comm_id.to_string());
                     return PlotEvent::Note("[View(): the data viewer only works in VS Code, with the betteR extension]");
                 };
-                self.data_comms.lock().unwrap().insert(comm_id.to_string());
+                self.state().data_comms.insert(comm_id.to_string());
                 ide.send(json!({
                     "type": "comm_open",
                     "comm_id": comm_id,
@@ -298,7 +328,7 @@ impl PlotRelay {
                 }));
                 PlotEvent::Handled
             },
-            "comm_msg" if self.data_comms.lock().unwrap().contains(comm_id) => {
+            "comm_msg" if self.state().data_comms.contains(comm_id) => {
                 if let Some(ide) = self.ide() {
                     ide.send(json!({
                         "type": "comm_event",
@@ -309,7 +339,7 @@ impl PlotRelay {
                 }
                 PlotEvent::Handled
             },
-            "comm_close" if self.data_comms.lock().unwrap().remove(comm_id) => {
+            "comm_close" if self.state().data_comms.remove(comm_id) => {
                 if let Some(ide) = self.ide() {
                     ide.send(json!({ "type": "comm_closed", "comm_id": comm_id }));
                 }
@@ -357,7 +387,7 @@ impl PlotRelay {
     /// URL on ark's local help proxy. Also replies to IDE topic lookups.
     fn handle_help(&self, msg: &Message) -> PlotEvent {
         let data = &msg.content["data"];
-        let request = msg.parent_id().and_then(|p| self.pending_help.lock().unwrap().remove(p));
+        let request = self.take_pending(msg, ReplyKind::HelpTopic);
         if let (Some(id), Some(ide)) = (request, self.ide()) {
             let found = data["result"].as_bool().unwrap_or(false);
             let mut reply = json!({ "type": "help_topic_reply", "id": id, "found": found });
@@ -406,20 +436,28 @@ impl PlotRelay {
     pub fn expire_requests(&self) {
         let Some(ide) = self.ide() else { return };
         let now = Instant::now();
-        let mut waiting = self.waiting.lock().unwrap();
-        waiting.extend(ide.take_plot_requests().into_iter().map(|req| (now, req)));
-        waiting.retain(|(taken, req)| {
-            let expired = expires_after(req).is_some_and(|timeout| now.duration_since(*taken) >= timeout);
-            if expired && let Some(reply) = expired_reply(req) {
-                ide.send(reply);
-            }
-            !expired
-        });
+        let mut expired = Vec::new();
+        {
+            let mut state = self.state();
+            state.waiting.extend(ide.take_plot_requests().into_iter().map(|req| (now, req)));
+            state.waiting.retain(|(taken, req)| {
+                let late = expires_after(req).is_some_and(|timeout| now.duration_since(*taken) >= timeout);
+                if late {
+                    expired.push(req.clone());
+                }
+                !late
+            });
+            // Replies that never came: the IDE has timed those out itself.
+            state.pending.retain(|_, (_, _, sent)| now.duration_since(*sent) < PENDING_TTL);
+        }
+        for reply in expired.iter().filter_map(expired_reply) {
+            ide.send(reply);
+        }
     }
 
     /// Sends the IDE's queued plot requests (render, size hints, close) to the kernel.
-    pub fn send_requests(&self, client: &KernelClient) {
-        let closes = std::mem::take(&mut *self.pending_closes.lock().unwrap());
+    pub fn relay_requests(&self, client: &KernelClient) {
+        let closes = std::mem::take(&mut self.state().pending_closes);
         for comm_id in closes {
             let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
         }
@@ -427,17 +465,18 @@ impl PlotRelay {
         let Some(ide) = self.ide() else {
             // The IDE is gone: its data explorers can't be seen any more.
             if self.ide.is_some() {
-                let mut pending = self.pending_closes.lock().unwrap();
-                pending.extend(self.data_comms.lock().unwrap().drain());
+                let mut state = self.state();
+                let data: Vec<String> = state.data_comms.drain().collect();
+                state.pending_closes.extend(data);
             }
             return;
         };
         self.expire_requests();
-        let requests: Vec<Value> = self.waiting.lock().unwrap().drain(..).map(|(_, req)| req).collect();
+        let requests: Vec<Value> = std::mem::take(&mut self.state().waiting).into_iter().map(|(_, req)| req).collect();
         for req in requests {
             let comm_id = req["comm_id"].as_str().unwrap_or_default();
             match req["type"].as_str() {
-                Some("plot_render") if !self.comms.lock().unwrap().contains(comm_id) => {
+                Some("plot_render") if !self.state().plot_comms.contains(comm_id) => {
                     ide.send(json!({
                         "type": "plot_render_reply",
                         "id": req["id"],
@@ -457,7 +496,7 @@ impl PlotRelay {
                     });
                     match client.send(Channel::Shell, "comm_msg", json!({ "comm_id": comm_id, "data": data })) {
                         Ok(msg_id) => {
-                            self.pending.lock().unwrap().insert(msg_id, req["id"].clone());
+                            self.add_pending(msg_id, ReplyKind::PlotRender, req["id"].clone());
                         },
                         Err(err) => ide.send(json!({
                             "type": "plot_render_reply",
@@ -470,7 +509,7 @@ impl PlotRelay {
                 // A hint with no reply: if the send fails the kernel is gone,
                 // and the IDE sends the size again on its next resize.
                 Some("plot_settings") => {
-                    if let Some(ui) = self.ui_comm.lock().unwrap().clone() {
+                    if let Some(ui) = self.state().ui_comm.clone() {
                         let _ = client.send(
                             Channel::Shell,
                             "comm_msg",
@@ -492,7 +531,7 @@ impl PlotRelay {
                 // Help for a topic (e.g. F1 in the editor); ark replies with
                 // whether it was found and, if so, sends `show_help`.
                 Some("help_topic") => {
-                    let Some(help) = self.help_comm.lock().unwrap().clone() else {
+                    let Some(help) = self.state().help_comm.clone() else {
                         ide.send(json!({ "type": "help_topic_reply", "id": req["id"], "found": false }));
                         continue;
                     };
@@ -505,7 +544,7 @@ impl PlotRelay {
                     // A failed send is answered at once, so F1 doesn't wait out its timeout.
                     match client.send(Channel::Shell, "comm_msg", json!({ "comm_id": help, "data": data })) {
                         Ok(msg_id) => {
-                            self.pending_help.lock().unwrap().insert(msg_id, req["id"].clone());
+                            self.add_pending(msg_id, ReplyKind::HelpTopic, req["id"].clone());
                         },
                         Err(err) => ide.send(json!({
                             "type": "help_topic_reply",
@@ -519,9 +558,9 @@ impl PlotRelay {
                 // ...) or the UI comm (`evaluate_code`); answered with `comm_rpc_reply`.
                 Some("comm_rpc") => {
                     let comm = match (req["comm"].as_str(), req["comm_id"].as_str()) {
-                        (Some("variables"), _) => self.variables_comm.lock().unwrap().clone(),
-                        (Some("ui"), _) => self.ui_comm.lock().unwrap().clone(),
-                        (_, Some(id)) if self.data_comms.lock().unwrap().contains(id) => Some(id.to_string()),
+                        (Some("variables"), _) => self.state().variables_comm.clone(),
+                        (Some("ui"), _) => self.state().ui_comm.clone(),
+                        (_, Some(id)) if self.state().data_comms.contains(id) => Some(id.to_string()),
                         _ => None,
                     };
                     let Some(comm) = comm else {
@@ -538,7 +577,7 @@ impl PlotRelay {
                     }
                     match client.send(Channel::Shell, "comm_msg", json!({ "comm_id": comm, "data": data })) {
                         Ok(msg_id) => {
-                            self.pending_rpc.lock().unwrap().insert(msg_id, req["id"].clone());
+                            self.add_pending(msg_id, ReplyKind::CommRpc, req["id"].clone());
                         },
                         Err(err) => ide.send(json!({
                             "type": "comm_rpc_reply",
@@ -549,13 +588,13 @@ impl PlotRelay {
                 },
                 // The IDE closed a data explorer: free ark's view of the table.
                 Some("comm_close") => {
-                    if self.data_comms.lock().unwrap().remove(comm_id) {
+                    if self.state().data_comms.remove(comm_id) {
                         let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
                     }
                 },
                 // The IDE dropped the plot from its history: free ark's recording.
                 // Only a plot ark still has, as `comm_close` checks for data explorers.
-                Some("plot_close") if self.comms.lock().unwrap().remove(comm_id) => {
+                Some("plot_close") if self.state().plot_comms.remove(comm_id) => {
                     let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
                 },
                 _ => {},
@@ -572,7 +611,7 @@ fn expires_after(req: &Value) -> Option<Duration> {
     req["timeout_ms"].as_u64().map(Duration::from_millis)
 }
 
-/// The answer to a request dropped by [`PlotRelay::expire_requests`]: the
+/// The answer to a request dropped by [`CommRelay::expire_requests`]: the
 /// request's usual reply, carrying an error that says it was not run.
 fn expired_reply(req: &Value) -> Option<Value> {
     let id = &req["id"];
@@ -747,11 +786,11 @@ mod tests {
 
     #[test]
     fn console_comms_lists_everything_to_close() {
-        let relay = PlotRelay::new(None);
+        let relay = CommRelay::new(None);
         relay.set_help_comm("h");
         relay.set_variables_comm("v");
-        relay.comms.lock().unwrap().insert("p".into());
-        relay.data_comms.lock().unwrap().insert("d".into());
+        relay.state().plot_comms.insert("p".into());
+        relay.state().data_comms.insert("d".into());
         let mut ids = relay.console_comms();
         ids.sort();
         assert_eq!(ids, ["d", "h", "p", "v"]);
@@ -759,10 +798,10 @@ mod tests {
 
     #[test]
     fn standalone_keeps_only_the_latest_plot_open() {
-        let relay = PlotRelay::new(None);
+        let relay = CommRelay::new(None);
         relay.track_plot("a");
         relay.track_plot("b");
-        assert_eq!(*relay.pending_closes.lock().unwrap(), ["a"]);
+        assert_eq!(*relay.state().pending_closes, ["a"]);
         assert_eq!(relay.console_comms(), ["b"]);
     }
 
@@ -772,7 +811,7 @@ mod tests {
 
     #[test]
     fn wakes_the_main_loop_for_what_it_would_show() {
-        let relay = PlotRelay::new(None);
+        let relay = CommRelay::new(None);
         relay.set_ui_comm("ui");
         relay.set_help_comm("help");
         relay.track_plot("p");
@@ -790,7 +829,7 @@ mod tests {
         assert!(!wakes(&on("ui", "prompt_state")));
         // No comm id never matches a comm.
         assert!(!wakes(&comm("comm_msg", json!({ "data": { "method": "show_url" } }))));
-        assert!(!PlotRelay::new(None).wants_main_loop(&comm("comm_msg", json!({ "data": { "method": "show_help" } }))));
+        assert!(!CommRelay::new(None).wants_main_loop(&comm("comm_msg", json!({ "data": { "method": "show_help" } }))));
     }
 
     /// An IDE that accepts the console's hello and then hangs up.
@@ -811,7 +850,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_standalone_when_the_ide_drops() {
-        let relay = PlotRelay::new(Some(dropped_ide()));
+        let relay = CommRelay::new(Some(dropped_ide()));
         assert!(!relay.hosted());
         // A plot is drawn inline, not sent to the dead socket.
         let pre = json!({ "data": "QQ==", "mime_type": "image/png" });
@@ -819,7 +858,7 @@ mod tests {
         // Only the latest plot stays open, as standalone.
         relay.track_plot("a");
         relay.track_plot("b");
-        assert_eq!(*relay.pending_closes.lock().unwrap(), ["a"]);
+        assert_eq!(*relay.state().pending_closes, ["a"]);
         // Interactive output goes to the system opener.
         let ui = json!({ "method": "show_url", "params": { "url": "http://localhost:1" } });
         assert!(matches!(relay.handle_ui(&ui), PlotEvent::Open { .. }));
@@ -827,7 +866,7 @@ mod tests {
 
     /// A hosted relay whose IDE is a loopback socket; what the relay sends
     /// to the IDE arrives on the channel, one parsed message at a time.
-    fn hosted_relay() -> (PlotRelay, std::sync::mpsc::Receiver<Value>) {
+    fn hosted_relay() -> (CommRelay, std::sync::mpsc::Receiver<Value>) {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -843,7 +882,7 @@ mod tests {
             }
         });
         let ide = Ide::connect(port, "token", Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
-        (PlotRelay::new(Some(ide)), rx)
+        (CommRelay::new(Some(ide)), rx)
     }
 
     fn sent(rx: &std::sync::mpsc::Receiver<Value>) -> Value {
@@ -870,19 +909,19 @@ mod tests {
         assert_eq!(msg["pre_render"]["data"], "QQ==");
         // Hosted, earlier plots stay open.
         relay.track_plot("q");
-        assert!(relay.pending_closes.lock().unwrap().is_empty());
+        assert!(relay.state().pending_closes.is_empty());
 
         // An update is announced; a render reply answers the IDE's request.
         let update = comm("comm_msg", json!({ "comm_id": "q", "data": { "method": "update", "params": { "pre_render": pre } } }));
         assert!(matches!(relay.handle(&update), PlotEvent::Handled));
         assert_eq!(sent(&rx)["type"], "plot_update");
-        relay.pending.lock().unwrap().insert("m1".into(), json!(7));
+        relay.add_pending("m1".into(), ReplyKind::PlotRender, json!(7));
         let done = reply("comm_msg", "m1", json!({ "comm_id": "q", "data": { "result": { "data": "QQ" } } }));
         assert!(matches!(relay.handle(&done), PlotEvent::Handled));
         let msg = sent(&rx);
         assert_eq!((msg["type"].as_str(), msg["id"].as_u64()), (Some("plot_render_reply"), Some(7)));
         assert_eq!(msg["result"]["data"], "QQ==");
-        assert!(relay.pending.lock().unwrap().is_empty());
+        assert!(relay.state().pending.is_empty());
 
         // Closing tells the IDE once; a second close is not ours.
         let close = comm("comm_close", json!({ "comm_id": "q" }));
@@ -894,7 +933,7 @@ mod tests {
 
     #[test]
     fn standalone_plots_are_drawn_or_ignored() {
-        let relay = PlotRelay::new(None);
+        let relay = CommRelay::new(None);
         let pre = json!({ "data": "QQ", "mime_type": "image/png" });
         let open = comm("comm_open", json!({ "comm_id": "p", "target_name": PLOT_COMM_TARGET, "data": { "pre_render": pre } }));
         assert!(matches!(relay.handle(&open), PlotEvent::Image(data) if data == "QQ=="));
@@ -912,10 +951,10 @@ mod tests {
     #[test]
     fn the_data_viewer_needs_the_ide() {
         // Standalone: a note, and the comm is closed so ark doesn't keep it.
-        let relay = PlotRelay::new(None);
+        let relay = CommRelay::new(None);
         let open = comm("comm_open", json!({ "comm_id": "d", "target_name": DATA_EXPLORER_COMM_TARGET, "data": {} }));
         assert!(matches!(relay.handle(&open), PlotEvent::Note(_)));
-        assert_eq!(*relay.pending_closes.lock().unwrap(), ["d"]);
+        assert_eq!(*relay.state().pending_closes, ["d"]);
         assert!(relay.console_comms().is_empty());
 
         // Hosted: opened, events and close relayed, then forgotten.
@@ -936,7 +975,7 @@ mod tests {
     #[test]
     fn rpc_replies_go_back_to_the_ide() {
         let (relay, rx) = hosted_relay();
-        relay.pending_rpc.lock().unwrap().insert("m".into(), json!(3));
+        relay.add_pending("m".into(), ReplyKind::CommRpc, json!(3));
         let answer = reply("comm_msg", "m", json!({ "comm_id": "d", "data": { "result": { "rows": 2 }, "error": null } }));
         assert!(matches!(relay.handle(&answer), PlotEvent::Handled));
         let msg = sent(&rx);
@@ -970,7 +1009,7 @@ mod tests {
 
     #[test]
     fn standalone_ui_and_help_open_in_the_system_browser() {
-        let relay = PlotRelay::new(None);
+        let relay = CommRelay::new(None);
         relay.set_ui_comm("ui");
         relay.set_help_comm("h");
         let ui = |method: &str, params: Value| comm("comm_msg", json!({ "comm_id": "ui", "data": { "method": method, "params": params } }));
@@ -996,13 +1035,13 @@ mod tests {
     fn help_topic_lookups_are_answered_to_the_ide() {
         let (relay, rx) = hosted_relay();
         relay.set_help_comm("h");
-        relay.pending_help.lock().unwrap().insert("m".into(), json!(9));
+        relay.add_pending("m".into(), ReplyKind::HelpTopic, json!(9));
         let found = reply("comm_msg", "m", json!({ "comm_id": "h", "data": { "result": true } }));
         assert!(matches!(relay.handle(&found), PlotEvent::Handled));
         let msg = sent(&rx);
         assert_eq!((msg["type"].as_str(), msg["id"].as_u64(), msg["found"].as_bool()), (Some("help_topic_reply"), Some(9), Some(true)));
         assert!(msg.get("error").is_none());
-        relay.pending_help.lock().unwrap().insert("m2".into(), json!(10));
+        relay.add_pending("m2".into(), ReplyKind::HelpTopic, json!(10));
         let failed = reply("comm_msg", "m2", json!({ "comm_id": "h", "data": { "result": false, "error": "no" } }));
         relay.handle(&failed);
         let msg = sent(&rx);
@@ -1097,6 +1136,17 @@ mod tests {
     #[test]
     fn sixel_rejects_garbage() {
         assert!(inline_image(ImageProtocol::Sixel, "QUJD").is_err());
+    }
+
+    #[test]
+    fn replies_that_never_come_are_evicted() {
+        let (relay, _rx) = hosted_relay();
+        relay.add_pending("old".into(), ReplyKind::PlotRender, json!(1));
+        relay.add_pending("new".into(), ReplyKind::HelpTopic, json!(2));
+        relay.state().pending.get_mut("old").unwrap().2 = Instant::now() - PENDING_TTL - Duration::from_secs(1);
+        relay.expire_requests();
+        let state = relay.state();
+        assert_eq!(state.pending.keys().collect::<Vec<_>>(), ["new"]);
     }
 }
 

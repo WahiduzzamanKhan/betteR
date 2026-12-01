@@ -25,7 +25,7 @@ use crate::jupyter::{Channel, KernelClient, Message};
 use crate::kernel::{SessionEnd, SpawnedKernel, QUIT_GRACE};
 use crate::lsp::{CompletionBackend, LspClient, LspCompleter, Trigger};
 use crate::plots::{
-    detect_image_protocol, inline_image, ImageProtocol, PlotEvent, PlotRelay, HELP_COMM_TARGET, VARIABLES_COMM_TARGET,
+    detect_image_protocol, inline_image, ImageProtocol, PlotEvent, CommRelay, HELP_COMM_TARGET, VARIABLES_COMM_TARGET,
 };
 
 const UI_COMM_TARGET: &str = "positron.ui";
@@ -219,7 +219,7 @@ pub struct Repl {
     /// The running code was typed here (not sent by the IDE), so a debugger
     /// stop it causes should leave keyboard focus in the console.
     running_typed_input: bool,
-    plots: Arc<PlotRelay>,
+    plots: Arc<CommRelay>,
     image_protocol: Option<ImageProtocol>,
     /// Output starting with one of R's debugger lines (`Called from:`, `debug
     /// at`, ...), held until the prompt shows whether R really stopped in
@@ -395,8 +395,8 @@ fn is_comm(comm: Option<&str>, msg: &Message) -> bool {
 
 /// True for IOPub traffic that should interrupt line editing: debugger
 /// commands from the IDE, and output produced on behalf of another client,
-/// including plots, help and interactive output (see [`PlotRelay::wants_main_loop`]).
-fn needs_main_loop(msg: &Message, dap_comm: Option<&str>, plots: &PlotRelay) -> bool {
+/// including plots, help and interactive output (see [`CommRelay::wants_main_loop`]).
+fn needs_main_loop(msg: &Message, dap_comm: Option<&str>, plots: &CommRelay) -> bool {
     match msg.msg_type() {
         "comm_msg" if is_comm(dap_comm, msg) => true,
         "stream" | "execute_result" | "display_data" | "error" => true,
@@ -444,7 +444,7 @@ impl Repl {
             kitty: false,
             echo_highlighter: RHighlighter::new(),
             running_typed_input: false,
-            plots: Arc::new(PlotRelay::new(None)),
+            plots: Arc::new(CommRelay::new(None)),
             // Escapes drawn into a file or pipe would corrupt it.
             image_protocol: if std::io::stdout().is_terminal() { detect_image_protocol(settings.inline_plots()) } else { None },
             held_debug: DebugHold::default(),
@@ -509,7 +509,7 @@ impl Repl {
         if let Some((port, token)) = ide {
             let ide = Ide::connect(port, &token, self.wake.clone())?;
             self.ide = Some(ide.clone());
-            self.plots = Arc::new(PlotRelay::new(Some(ide.clone())));
+            self.plots = Arc::new(CommRelay::new(Some(ide.clone())));
             // Like completion below: the console works without it.
             if let Err(err) = self.open_debugger(&ide) {
                 if err.is::<StartupInterrupted>() {
@@ -837,7 +837,7 @@ impl Repl {
                 let Ok(client) = client.try_lock() else { continue };
                 // Hosted plot traffic is relayed right here, without
                 // interrupting whatever is being typed at the prompt.
-                plots.send_requests(&client);
+                plots.relay_requests(&client);
                 while let Ok(Some((_, msg))) = client.poll(&[Channel::Iopub], Duration::ZERO) {
                     // What's left after relaying (`prompt_state`, output) is
                     // the REPL's to handle.
@@ -1403,7 +1403,7 @@ impl Repl {
     }
 
     /// Standalone with inline plots: sizes new plots to the terminal (see
-    /// [`PlotRelay::sync_terminal_size`]). The idle pump does this while the
+    /// [`CommRelay::sync_terminal_size`]). The idle pump does this while the
     /// prompt waits; this catches a resize that happened since.
     fn sync_plot_size(&mut self) {
         self.plots.sync_terminal_size(&self.client.lock().unwrap());
@@ -2098,7 +2098,7 @@ mod tests {
     #[test]
     fn iopub_output_interrupts_line_editing() {
         use super::needs_main_loop;
-        let plots = crate::plots::PlotRelay::new(None);
+        let plots = crate::plots::CommRelay::new(None);
         let msg = |t: &str, content: Value| Message { header: json!({ "msg_type": t }), parent_header: json!({}), content };
         for t in ["stream", "execute_result", "display_data", "error"] {
             assert!(needs_main_loop(&msg(t, json!({})), None, &plots), "{t}");
