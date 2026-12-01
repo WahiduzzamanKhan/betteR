@@ -5,17 +5,15 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use reedline::{CompletionResult, CompletionStatus, Completer, Span, Suggestion};
+use reedline::{Span, Suggestion};
 use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
 
-use crate::assist::{code_context, Generation, SharedDocs};
 use crate::ide::Ide;
 
 const DOC_URI: &str = "untitled:better-console";
@@ -251,7 +249,7 @@ fn position_to_byte(text: &str, pos: &Value) -> Option<usize> {
 }
 
 /// Start of the R identifier ending at `pos`.
-fn word_start(text: &str, pos: usize) -> usize {
+pub(crate) fn word_start(text: &str, pos: usize) -> usize {
     let before = &text[..pos];
     before
         .char_indices()
@@ -264,7 +262,7 @@ fn word_start(text: &str, pos: usize) -> usize {
 /// Converts LSP completion items into reedline suggestions, each with the item
 /// it came from: resolves the span to replace, filters by the typed prefix
 /// (LSP leaves filtering to clients), and orders by the server's `sortText`.
-fn ranked_suggestions<'a>(text: &str, pos: usize, items: &'a [Value]) -> Vec<(Suggestion, &'a Value)> {
+pub(crate) fn ranked_suggestions<'a>(text: &str, pos: usize, items: &'a [Value]) -> Vec<(Suggestion, &'a Value)> {
     let mut out: Vec<(bool, String, Suggestion, &Value)> = Vec::new();
     for item in items {
         let label = item["label"].as_str().unwrap_or_default();
@@ -402,212 +400,11 @@ impl CompletionBackend {
     }
 }
 
-/// When completion as you type shows suggestions (`completion.min_chars` and
-/// `completion.delay_ms`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Trigger {
-    /// Name characters before the cursor.
-    pub min_chars: usize,
-    /// How long typing must pause first.
-    pub delay: Duration,
-}
-
-/// Completion as you type gives up quickly rather than stall typing.
-const AUTO_TIMEOUT: Duration = Duration::from_millis(800);
-const EXPLICIT_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// The server's answer for one word, narrowed locally as the word grows, until
-/// code runs.
-struct Cached {
-    /// The text before the word: the word's context.
-    before: String,
-    prefix: String,
-    items: Vec<Value>,
-    /// The [`Generation`] it was asked in.
-    generation: u64,
-}
-
-pub struct LspCompleter {
-    backend: CompletionBackend,
-    /// Help for the suggestions, shared with the menu that fetches it.
-    docs: SharedDocs,
-    /// Set (by the edit mode) when Tab asked for completions.
-    tab_pressed: Arc<AtomicBool>,
-    /// Counts the completion menu's openings, odd while open (kept by the menu).
-    menu_openings: Arc<AtomicU64>,
-    /// The word context Tab was pressed in, and the menu opening it led to:
-    /// while that menu stays open there, any prefix gets suggestions.
-    explicit: Option<(String, u64)>,
-    cache: Option<Cached>,
-    generation: Generation,
-    trigger: Trigger,
-    /// The pause being waited for, and the line and cursor it is for.
-    waiting: Option<(Instant, String, usize)>,
-    /// The line and cursor whose pause has passed.
-    due: Option<(String, usize)>,
-    /// The menu opening that has shown suggestions: no more waiting in it.
-    shown_in: Option<u64>,
-}
-
-impl LspCompleter {
-    pub fn new(
-        backend: CompletionBackend,
-        docs: SharedDocs,
-        tab_pressed: Arc<AtomicBool>,
-        menu_openings: Arc<AtomicU64>,
-        generation: Generation,
-        trigger: Trigger,
-    ) -> Self {
-        Self {
-            backend,
-            docs,
-            tab_pressed,
-            menu_openings,
-            explicit: None,
-            cache: None,
-            generation,
-            trigger,
-            waiting: None,
-            due: None,
-            shown_in: None,
-        }
-    }
-
-    /// The suggestions for `items`; notes which item each came from, for the
-    /// menu to show its help.
-    fn suggestions(&self, line: &str, pos: usize, items: &[Value]) -> Vec<Suggestion> {
-        let ranked = ranked_suggestions(line, pos, items);
-        let items = ranked.iter().map(|(_, item)| (*item).clone()).collect();
-        self.docs.lock().unwrap().set_items(items, self.generation.current());
-        ranked.into_iter().map(|(suggestion, _)| suggestion).collect()
-    }
-
-    /// Whether completion as you type has anything worth showing here: a name
-    /// of at least `min_chars` characters, or right after `$`, `@` or `::`;
-    /// never inside strings or comments.
-    fn wanted(line: &str, start: usize, pos: usize, min_chars: usize) -> bool {
-        let before = &line[..start];
-        let prefix = &line[start..pos];
-        if prefix.starts_with(|c: char| c.is_ascii_digit()) || code_context(line, pos).in_string_or_comment {
-            return false;
-        }
-        prefix.chars().count() >= min_chars || before.ends_with('$') || before.ends_with('@') || before.ends_with("::")
-    }
-}
-
-impl Completer for LspCompleter {
-    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
-        let start = word_start(line, pos);
-        let before = &line[..start];
-        let prefix = &line[start..pos];
-        let opening = self.menu_openings.load(Ordering::SeqCst);
-        if self.tab_pressed.swap(false, Ordering::SeqCst) {
-            self.explicit = Some((before.to_string(), opening));
-        }
-        let explicit = self.explicit.as_ref().is_some_and(|(b, o)| b == before && *o == opening);
-        if !explicit && !Self::wanted(line, start, pos, self.trigger.min_chars) {
-            self.waiting = None;
-            self.docs.lock().unwrap().items.clear();
-            return CompletionResult::fresh(Vec::new());
-        }
-        // With a delay, a menu that hasn't shown anything yet stays empty
-        // until typing pauses: `poll_completion` then has reedline ask again.
-        // Once it shows suggestions, they follow the typing at once.
-        if !explicit && !self.trigger.delay.is_zero() && self.shown_in != Some(opening) {
-            let here = (line.to_string(), pos);
-            if self.due.take().is_none_or(|due| due != here) {
-                self.waiting = Some((Instant::now() + self.trigger.delay, here.0, here.1));
-                return CompletionResult::Pending;
-            }
-        }
-        self.waiting = None;
-        let result = self.lookup(line, pos, before, prefix, explicit);
-        if !result.suggestions().is_empty() {
-            self.shown_in = Some(opening);
-        }
-        result
-    }
-
-    fn poll_completion(&mut self) -> CompletionStatus {
-        let Some((deadline, ..)) = &self.waiting else {
-            return CompletionStatus::Idle;
-        };
-        // Tab doesn't wait.
-        if Instant::now() < *deadline && !self.tab_pressed.load(Ordering::SeqCst) {
-            return CompletionStatus::Pending;
-        }
-        let (_, line, pos) = self.waiting.take().expect("waiting");
-        self.due = Some((line, pos));
-        CompletionStatus::Ready
-    }
-}
-
-impl LspCompleter {
-    /// The suggestions for the word before `pos`, from the cache or ark.
-    fn lookup(&mut self, line: &str, pos: usize, before: &str, prefix: &str, explicit: bool) -> CompletionResult {
-        let generation = self.generation.current();
-        let reusable = self.cache.as_ref().is_some_and(|c| {
-            c.generation == generation && c.before == before && prefix.starts_with(c.prefix.as_str())
-        });
-        if !reusable {
-            self.cache = None;
-            let timeout = if explicit { EXPLICIT_TIMEOUT } else { AUTO_TIMEOUT };
-            // Reedline passes the line only up to the cursor, so a string being
-            // typed is unterminated, and ark offers no file paths for those.
-            let closed;
-            let text = match code_context(line, pos).open_quote {
-                Some(quote) => {
-                    closed = format!("{line}{quote}");
-                    &closed
-                },
-                None => line,
-            };
-            let Ok((items, incomplete)) = self.backend.completions(text, pos, timeout) else {
-                self.docs.lock().unwrap().items.clear();
-                return CompletionResult::fresh(Vec::new());
-            };
-            let suggestions = self.suggestions(line, pos, &items);
-            // An incomplete list must be asked for again as the word grows.
-            if !incomplete {
-                self.cache = Some(Cached {
-                    before: before.to_string(),
-                    prefix: prefix.to_string(),
-                    items,
-                    generation,
-                });
-            }
-            return CompletionResult::fresh(suggestions);
-        }
-        let cached = self.cache.as_ref().expect("reusable cache");
-        CompletionResult::fresh(self.suggestions(line, pos, &cached.items))
-    }
-}
-
-/// What kind of thing a completion is, shown beside the menu until its help
-/// arrives, or instead of help (the package is in the list itself).
-pub fn kind_label(item: &Value) -> Option<String> {
-    let kind = match item["kind"].as_u64() {
-        Some(2 | 3) => Some("function"),
-        Some(5) => Some("column"),
-        Some(6) => Some("variable"),
-        Some(9) => Some("package"),
-        Some(12) => Some("value"),
-        Some(14) => Some("keyword"),
-        Some(15) => Some("snippet"),
-        Some(17) => Some("file"),
-        Some(19) => Some("folder"),
-        Some(21) => Some("constant"),
-        Some(22) => Some("object"),
-        _ => None,
-    };
-    let label = item["label"].as_str().unwrap_or_default();
-    let detail = item["detail"].as_str().filter(|d| *d != label && !d.is_empty());
-    detail.or(kind).map(str::to_string)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// [`ranked_suggestions`] without the items they came from.
     fn to_suggestions(text: &str, pos: usize, items: &[Value]) -> Vec<Suggestion> {
@@ -676,118 +473,6 @@ mod tests {
         assert_eq!(snippet_to_cursor("lm(${1:formula})"), "lm(");
         assert_eq!(snippet_to_cursor("cost\\$"), "cost$");
         assert_eq!(snippet_to_cursor("mpg"), "mpg");
-    }
-
-    #[test]
-    fn kind_labels_prefer_detail_then_kind() {
-        assert_eq!(kind_label(&json!({"label": "mean", "kind": 3})).as_deref(), Some("function"));
-        assert_eq!(kind_label(&json!({"label": "x", "kind": 6})).as_deref(), Some("variable"));
-        assert_eq!(kind_label(&json!({"label": "dplyr", "kind": 9})).as_deref(), Some("package"));
-        assert_eq!(kind_label(&json!({"label": "x", "kind": 6, "detail": "numeric"})).as_deref(), Some("numeric"));
-        // A detail that repeats the label, or is empty, says nothing.
-        assert_eq!(kind_label(&json!({"label": "x", "kind": 6, "detail": "x"})).as_deref(), Some("variable"));
-        assert_eq!(kind_label(&json!({"label": "x", "kind": 6, "detail": ""})).as_deref(), Some("variable"));
-        assert_eq!(kind_label(&json!({"label": "x", "kind": 99})), None);
-        assert_eq!(kind_label(&json!({"label": "x"})), None);
-    }
-
-    #[test]
-    fn completion_as_you_type_needs_a_name_or_an_accessor() {
-        let wanted = |line: &str, min: usize| LspCompleter::wanted(line, word_start(line, line.len()), line.len(), min);
-        assert!(!wanted("x <- m", 2));
-        assert!(wanted("x <- me", 2));
-        assert!(wanted("x$", 3));
-        assert!(wanted("x@", 3));
-        assert!(wanted("stats::", 3));
-        // Numbers, strings and comments are never completed.
-        assert!(!wanted("x <- 123", 1));
-        assert!(!wanted("x <- \"abc", 1));
-        assert!(!wanted("# abc", 1));
-    }
-
-    /// A completer over a fake IDE that counts the completion requests it gets.
-    fn completer(delay: Duration, items: Value, incomplete: bool) -> (LspCompleter, Arc<std::sync::atomic::AtomicUsize>, Arc<AtomicBool>, Generation) {
-        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = asked.clone();
-        let ide = crate::ide::tests::fake_ide(move |msg| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            // As the extension forwards the language client's result: a bare list, or a list object.
-            let result = if incomplete { json!({ "items": items, "isIncomplete": true }) } else { items.clone() };
-            json!({ "type": "complete_reply", "id": msg["id"], "items": result })
-        });
-        let tab = Arc::new(AtomicBool::new(false));
-        let generation = Generation::default();
-        let completer = LspCompleter::new(
-            CompletionBackend::Ide(ide),
-            SharedDocs::default(),
-            tab.clone(),
-            Arc::new(AtomicU64::new(1)),
-            generation.clone(),
-            Trigger { min_chars: 2, delay },
-        );
-        (completer, asked, tab, generation)
-    }
-
-    fn values(result: &CompletionResult) -> Vec<String> {
-        result.suggestions().iter().map(|s| s.value.clone()).collect()
-    }
-
-    #[test]
-    fn a_word_is_asked_for_once_and_narrowed_locally() {
-        let items = json!([{"label": "mean"}, {"label": "median"}, {"label": "min"}]);
-        let (mut c, asked, _, generation) = completer(Duration::ZERO, items, false);
-        assert_eq!(values(&c.complete("me", 2)), ["mean", "median"]);
-        assert_eq!(values(&c.complete("mea", 3)), ["mean"]);
-        assert_eq!(asked.load(Ordering::SeqCst), 1, "narrowing the word needs no new request");
-        // A different context, or code having run, asks again.
-        c.complete("f(me", 4);
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
-        generation.advance();
-        c.complete("f(mea", 5);
-        assert_eq!(asked.load(Ordering::SeqCst), 3);
-        // Deleting back past the cached prefix asks again too.
-        c.complete("f(m", 3);
-        c.complete("f(me", 4);
-        assert!(asked.load(Ordering::SeqCst) >= 4);
-    }
-
-    #[test]
-    fn an_incomplete_list_is_asked_for_again_as_the_word_grows() {
-        let items = json!([{"label": "mean"}]);
-        let (mut c, asked, _, _) = completer(Duration::ZERO, items, true);
-        c.complete("me", 2);
-        c.complete("mea", 3);
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn short_words_ask_nothing_until_tab() {
-        let (mut c, asked, tab, _) = completer(Duration::ZERO, json!([{"label": "mean"}]), false);
-        assert!(values(&c.complete("m", 1)).is_empty());
-        assert_eq!(asked.load(Ordering::SeqCst), 0);
-        tab.store(true, Ordering::SeqCst);
-        assert_eq!(values(&c.complete("m", 1)), ["mean"]);
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn typing_must_pause_before_suggestions_show() {
-        let (mut c, asked, tab, _) = completer(Duration::from_millis(50), json!([{"label": "mean"}]), false);
-        assert!(matches!(c.complete("me", 2), CompletionResult::Pending));
-        assert!(matches!(c.poll_completion(), CompletionStatus::Pending));
-        assert_eq!(asked.load(Ordering::SeqCst), 0);
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(matches!(c.poll_completion(), CompletionStatus::Ready));
-        assert_eq!(values(&c.complete("me", 2)), ["mean"]);
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
-        assert!(matches!(c.poll_completion(), CompletionStatus::Idle));
-
-        // Tab doesn't wait.
-        let (mut c, _, tab2, _) = completer(Duration::from_secs(60), json!([{"label": "mean"}]), false);
-        assert!(matches!(c.complete("me", 2), CompletionResult::Pending));
-        tab2.store(true, Ordering::SeqCst);
-        assert!(matches!(c.poll_completion(), CompletionStatus::Ready));
-        drop(tab);
     }
 
     /// One LSP message, framed.
