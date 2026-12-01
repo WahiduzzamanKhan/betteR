@@ -349,7 +349,6 @@ enum Outcome {
 }
 
 /// A top-level expression and its (row, byte column) extent in the input.
-#[derive(Debug, PartialEq)]
 struct Chunk {
     text: String,
     start: (usize, usize),
@@ -358,8 +357,8 @@ struct Chunk {
 
 fn end_point(code: &str) -> (usize, usize) {
     let rows = code.matches('\n').count();
-    let last = code.rsplit('\n').next().unwrap_or("");
-    (rows, last.len())
+    let last_line_start = code.rfind('\n').map_or(0, |i| i + 1);
+    (rows, code.len() - last_line_start)
 }
 
 /// Shifts a chunk's position by the location of the whole input, giving the
@@ -988,7 +987,7 @@ impl Repl {
                 },
                 Signal::ExternalBreak(_) => {},
                 Signal::CtrlD => break,
-                _ => continue,
+                _ => {},
             }
         }
         Ok(())
@@ -1254,13 +1253,20 @@ impl Repl {
         match event {
             PlotEvent::None => {},
             PlotEvent::Handled => return,
-            PlotEvent::Image(png) => return self.show_image(&png),
-            PlotEvent::Open { target, title } => return self.open_externally(&target, &title),
+            PlotEvent::Image(png) => {
+                self.show_image(&png);
+                return;
+            },
+            PlotEvent::Open { target, title } => {
+                self.open_externally(&target, &title);
+                return;
+            },
             PlotEvent::Note(note) => {
                 self.screen.clear_prompt();
                 self.screen.finish_line();
                 self.screen.write(note, Some(Color::DarkGray.normal()));
-                return self.screen.finish_line();
+                self.screen.finish_line();
+                return;
             },
         }
         let c = &msg.content;
@@ -1387,7 +1393,7 @@ impl Repl {
 
     /// Positron frontend RPCs (e.g. `View()`, `rstudioapi` shims) arrive on
     /// stdin and block R until answered, so reply with an error.
-    fn decline_rpc(&mut self, client: &KernelClient, msg: &Message) -> Result<()> {
+    fn decline_rpc(&self, client: &KernelClient, msg: &Message) -> Result<()> {
         let method = msg.content["method"].as_str().unwrap_or("this request");
         client.send_with_parent(
             Channel::Stdin,
