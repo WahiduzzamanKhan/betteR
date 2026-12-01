@@ -1418,17 +1418,12 @@ impl Repl {
         self.width = width;
         let Some(comm_id) = self.ui_comm.clone() else { return };
         let client = self.client.lock().unwrap();
-        let _ = client.send(
-            Channel::Shell,
-            "comm_msg",
+        let _ = client.comm_msg(
+            &comm_id,
             json!({
-                "comm_id": comm_id,
-                "data": {
-                    "jsonrpc": "2.0",
-                    "id": uuid::Uuid::new_v4().to_string(),
-                    "method": "call_method",
-                    "params": { "method": "setConsoleWidth", "params": [width] },
-                },
+                "id": uuid::Uuid::new_v4().to_string(),
+                "method": "call_method",
+                "params": { "method": "setConsoleWidth", "params": [width] },
             }),
         );
     }
