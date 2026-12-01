@@ -1870,7 +1870,7 @@ fn shown_debug_lines(text: &str) -> String {
     }
     messages.retain(|m| !m.contains(".ark_auto_step(") && !m.contains(".ark_breakpoint("));
     let cwd = std::env::current_dir().ok();
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let home = dirs::home_dir();
     messages.iter().map(|m| short_debug_location(m, cwd.as_deref(), home.as_deref())).collect()
 }
 
@@ -1888,11 +1888,12 @@ fn short_debug_location(message: &str, cwd: Option<&std::path::Path>, home: Opti
     }) else {
         return message.to_string();
     };
-    let decoded = percent_decode(&rest[..end]);
-    // `file:///C:/x` on Windows.
-    let decoded = if cfg!(windows) { decoded.trim_start_matches('/').to_string() } else { decoded };
+    // A host other than localhost (`file://server/share`) isn't a local path, so
+    // the message is left as it is.
+    let Some(path) = url::Url::parse(&format!("file://{}", &rest[..end])).ok().and_then(|u| u.to_file_path().ok()) else {
+        return message.to_string();
+    };
     // Compare resolved paths too: on macOS `/var` and `/tmp` lead into `/private`.
-    let path = PathBuf::from(&decoded);
     let paths = [Some(path.clone()), std::fs::canonicalize(&path).ok()];
     let under = |base: Option<&std::path::Path>| {
         let base = base?;
@@ -1907,29 +1908,9 @@ fn short_debug_location(message: &str, cwd: Option<&std::path::Path>, home: Opti
     } else if let Some(relative) = under(home) {
         format!("~/{relative}")
     } else {
-        decoded
+        path.display().to_string()
     };
     format!("debug at {shown}{}", &rest[end..])
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
-        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(b) => {
-                out.push(b);
-                i += 3;
-            },
-            None => {
-                out.push(bytes[i]);
-                i += 1;
-            },
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -2070,6 +2051,10 @@ mod tests {
         assert_eq!(short("debug at file:///home/me/my%20code/a.R#12: f(x)\n"), "debug at ~/my code/a.R#12: f(x)\n");
         assert_eq!(short("debug at file:///tmp/a%23b.R#2: x\n"), "debug at /tmp/a#b.R#2: x\n");
         // Code typed at the console has no file; other lines are left alone.
+        // Not a local path: a UNC host (on Windows it's a share), or no URL at all.
+        if cfg!(unix) {
+            assert_eq!(short("debug at file://server/share/a.R#1: x\n"), "debug at file://server/share/a.R#1: x\n");
+        }
         assert_eq!(short("debug at #1: a\n"), "debug at #1: a\n");
         assert_eq!(short("Called from: g()\n"), "Called from: g()\n");
     }
@@ -2134,19 +2119,6 @@ mod tests {
         assert_eq!(end_point("a\nbc"), (1, 2));
         assert_eq!(end_point("a\n"), (1, 0));
         assert_eq!(end_point("a\n\n\nééé"), (3, 6));
-    }
-
-    #[test]
-    fn percent_escapes_are_decoded_leniently() {
-        use super::percent_decode;
-        assert_eq!(percent_decode("a%20b"), "a b");
-        assert_eq!(percent_decode("%C3%A9"), "é");
-        assert_eq!(percent_decode("100%"), "100%");
-        assert_eq!(percent_decode("%zz%4"), "%zz%4");
-        assert_eq!(percent_decode("%41%42"), "AB");
-        // Invalid UTF-8 is replaced, not an error.
-        assert_eq!(percent_decode("%FF"), "\u{FFFD}");
-        assert_eq!(percent_decode(""), "");
     }
 
     #[test]
