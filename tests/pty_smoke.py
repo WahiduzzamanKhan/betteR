@@ -301,11 +301,6 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  [{detail!r}]" if not ok else ""), flush=True)
 
 
-def xfail(name, why):
-    """A check that can't pass until a known console gap is closed: reported, not counted."""
-    print(f"XFAIL {name}  ({why})", flush=True)
-
-
 # Without the kitty protocol, Unix terminals send Shift-Enter as plain Enter;
 # Windows reports it through the console API.
 NEWLINE_KEY = "Shift-Enter" if WINDOWS else "Option-Enter" if sys.platform == "darwin" else "Alt-Enter"
@@ -1353,28 +1348,24 @@ def password_prompt():
     t.expect(READY, TOP, timeout=60)
     t.raw = ""
     t.send('pw <- tryCatch(getOption("askpass")(paste0("Sec", "ret: ")), error = function(e) paste("ERR", conditionMessage(e)))\r')
-    t.expect(r"Secret: |" + READY, timeout=30)
-    out = ANSI.sub("", t.raw)
-    if "Secret: " not in out:
-        t.expect(TOP, timeout=5)
-        _, msg = t.run('cat(pw, "\\n")')
-        if "not supported in the terminal console" in msg:
-            # ark asks the frontend for passwords with a `ask_for_password` UI
-            # comm request, which the console declines; ark's own input
-            # requests are never `password: true`, so `read_password` can't be
-            # reached from R yet.
-            xfail("password prompt: input not echoed and reaches R",
-                  "the console declines ark's ask_for_password request (betteR#60)")
-        else:
-            check("password prompt shown", False, out + msg)
-        t.quit()
-        return
+    ok = t.expect(r"Secret: ", timeout=30)
+    check("password prompt shown", ok, ANSI.sub("", t.raw)[-300:])
     t.raw = ""
     t.send("hunter2\r")
     ok = t.expect(READY, TOP, timeout=20)
     check("password prompt: typed value not echoed", ok and "hunter2" not in ANSI.sub("", t.raw), t.raw[-300:])
     ok, out = t.run('cat("pw:", identical(pw, "hunter2"), "\\n")')
     check("password prompt: value reaches R", ok and "pw: TRUE" in out, out)
+    # Ctrl-C cancels: `askpass` returns NULL, the session carries on.
+    t.raw = ""
+    # The prompt text is built in R so the typed command's echo can't match it.
+    t.send('pw <- getOption("askpass")(paste0("Ag", "ain: "))\r')
+    ok = t.expect(r"Again: ", timeout=30)
+    t.send("\x03")
+    ok = ok and t.expect(READY, TOP, timeout=20)
+    check("password prompt: Ctrl-C cancels cleanly", ok, ANSI.sub("", t.raw)[-300:])
+    ok, out = t.run('cat("cancelled:", is.null(pw), "\\n")')
+    check("password prompt: cancel gives NULL", ok and "cancelled: TRUE" in out, out)
     t.quit()
 
 

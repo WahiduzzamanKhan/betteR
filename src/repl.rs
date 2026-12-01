@@ -1228,7 +1228,7 @@ impl Repl {
                 },
                 (Channel::Iopub, _) => self.handle_iopub(&msg),
                 (Channel::Stdin, "input_request") => interrupted |= self.handle_input_request(&client, &msg)?,
-                (Channel::Stdin, "rpc_request") => self.decline_rpc(&client, &msg)?,
+                (Channel::Stdin, "rpc_request") => self.handle_rpc_request(&client, &msg)?,
                 (Channel::Shell, "execute_reply") if ours => reply = Some(msg.content),
                 _ => {},
             }
@@ -1392,15 +1392,24 @@ impl Repl {
     }
 
     /// Positron frontend RPCs (e.g. `View()`, `rstudioapi` shims) arrive on
-    /// stdin and block R until answered, so reply with an error.
-    fn decline_rpc(&self, client: &KernelClient, msg: &Message) -> Result<()> {
+    /// stdin and block R until answered. `ask_for_password` (R's `askpass`
+    /// option, `rstudioapi::askForPassword()`) is answered by prompting
+    /// without echo; the others get an error. Hosted by the IDE or not, the
+    /// request comes to the console, and the terminal is where the user types.
+    fn handle_rpc_request(&mut self, client: &KernelClient, msg: &Message) -> Result<()> {
         let method = msg.content["method"].as_str().unwrap_or("this request");
-        client.send_with_parent(
-            Channel::Stdin,
-            "rpc_reply",
-            json!({ "error": { "code": -32601, "message": format!("`{method}` is not supported in the terminal console") } }),
-            msg.header.clone(),
-        )?;
+        let reply = if method == "ask_for_password" && self.editors.is_some() {
+            let prompt = msg.content["params"]["prompt"].as_str().unwrap_or_default();
+            self.screen.release_debug(false);
+            let full_prompt = format!("{}{}", std::mem::take(&mut self.screen.partial_line), prompt);
+            print!("\r\x1b[2K");
+            password_rpc_reply(read_password(&full_prompt)?)
+        } else if method == "ask_for_password" {
+            rpc_error_reply("`ask_for_password` needs a terminal to prompt on, and the console's input is piped")
+        } else {
+            rpc_error_reply(&format!("`{method}` is not supported in the terminal console"))
+        };
+        client.send_with_parent(Channel::Stdin, "rpc_reply", reply, msg.header.clone())?;
         Ok(())
     }
 
@@ -1824,6 +1833,18 @@ fn password_key(code: KeyCode, modifiers: KeyModifiers) -> PasswordKey {
     }
 }
 
+/// The `rpc_reply` to ark's `ask_for_password`: the entered string, or null
+/// when the user cancelled (Ctrl-C), which `askpass` callers treat as "no
+/// password given" and which is the reply type's `None`.
+fn password_rpc_reply(value: Option<String>) -> Value {
+    json!({ "result": value })
+}
+
+/// The `rpc_reply` that declines a request.
+fn rpc_error_reply(message: &str) -> Value {
+    json!({ "error": { "code": -32601, "message": message } })
+}
+
 /// Reads a line without echo. Returns None on Ctrl-C.
 fn read_password(prompt: &str) -> Result<Option<String>> {
     use crossterm::event::{read, Event, KeyEvent, KeyEventKind};
@@ -1921,7 +1942,7 @@ fn short_debug_location(message: &str, cwd: Option<&std::path::Path>, home: Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{locally_incomplete, password_key, rows_above_cursor, PasswordKey};
+    use super::{locally_incomplete, password_key, password_rpc_reply, rows_above_cursor, PasswordKey};
     use crossterm::event::{KeyCode, KeyModifiers};
 
     #[test]
@@ -1932,6 +1953,13 @@ mod tests {
         assert!(!locally_incomplete("x <- 1"));
         assert!(!locally_incomplete("f <- function() {}"));
         assert!(!locally_incomplete("x <- )\ny <- 2"));
+    }
+
+    #[test]
+    fn password_reply_is_the_string_or_null() {
+        assert_eq!(password_rpc_reply(Some("hunter2".into())), serde_json::json!({ "result": "hunter2" }));
+        assert_eq!(password_rpc_reply(Some(String::new())), serde_json::json!({ "result": "" }));
+        assert_eq!(password_rpc_reply(None), serde_json::json!({ "result": null }));
     }
 
     #[test]
