@@ -1358,7 +1358,8 @@ def password_prompt():
     check("password prompt: value reaches R", ok and "pw: TRUE" in out, out)
     # Ctrl-C cancels: `askpass` returns NULL, the session carries on.
     t.raw = ""
-    t.send('pw <- getOption("askpass")("Again: ")\r')
+    # The prompt text is built in R so the typed command's echo can't match it.
+    t.send('pw <- getOption("askpass")(paste0("Ag", "ain: "))\r')
     ok = t.expect(r"Again: ", timeout=30)
     t.send("\x03")
     ok = ok and t.expect(READY, TOP, timeout=20)
