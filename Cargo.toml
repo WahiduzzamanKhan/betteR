@@ -2,6 +2,7 @@
 name = "better"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.95"
 description = "A modern R console for the terminal, with the ark R kernel built in"
 license = "MIT"
 repository = "https://github.com/WahiduzzamanKhan/betteR"
@@ -24,6 +25,7 @@ toml = "1.2.1"
 tree-sitter = "0.24.7"
 # tree-sitter and zmq link native libraries, so they must be the exact versions ark uses.
 tree-sitter-r = { git = "https://github.com/r-lib/tree-sitter-r", rev = "d459b97a9a11dd81643ab674938bede2874663b0" }
+url = "2.5.8"
 uuid = { version = "1.29.2", features = ["v4"] }
 zmq = { git = "https://github.com/erickt/rust-zmq", rev = "5d78967" }
 

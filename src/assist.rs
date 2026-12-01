@@ -335,7 +335,7 @@ impl<M: Menu> CompletionMenu<M> {
     }
 
     /// Fetches help for the selected suggestion if it has none yet.
-    fn fetch_selected_help(&mut self, editor: &Editor) {
+    fn fetch_selected_help(&self, editor: &Editor) {
         let Some(selected) = self.selected.filter(|&i| i < self.inner.get_values().len()) else {
             return;
         };
@@ -613,11 +613,19 @@ pub struct LspCompleter {
     generation: Generation,
     trigger: Trigger,
     /// The pause being waited for, and the line and cursor it is for.
-    waiting: Option<(Instant, String, usize)>,
+    waiting: Option<Pause>,
     /// The line and cursor whose pause has passed.
     due: Option<(String, usize)>,
     /// The menu opening that has shown suggestions: no more waiting in it.
     shown_in: Option<u64>,
+}
+
+/// A pause in typing being waited for before completions are asked for.
+struct Pause {
+    deadline: Instant,
+    /// The line and cursor it is for.
+    line: String,
+    pos: usize,
 }
 
 impl LspCompleter {
@@ -687,7 +695,7 @@ impl Completer for LspCompleter {
         if !explicit && !self.trigger.delay.is_zero() && self.shown_in != Some(opening) {
             let here = (line.to_string(), pos);
             if self.due.take().is_none_or(|due| due != here) {
-                self.waiting = Some((Instant::now() + self.trigger.delay, here.0, here.1));
+                self.waiting = Some(Pause { deadline: Instant::now() + self.trigger.delay, line: here.0, pos: here.1 });
                 return CompletionResult::Pending;
             }
         }
@@ -700,16 +708,18 @@ impl Completer for LspCompleter {
     }
 
     fn poll_completion(&mut self) -> CompletionStatus {
-        let Some((deadline, ..)) = &self.waiting else {
+        if self.waiting.is_none() {
             return CompletionStatus::Idle;
-        };
-        // Tab doesn't wait.
-        if Instant::now() < *deadline && !self.tab_pressed.load(Ordering::SeqCst) {
-            return CompletionStatus::Pending;
         }
-        let (_, line, pos) = self.waiting.take().expect("waiting");
-        self.due = Some((line, pos));
-        CompletionStatus::Ready
+        // Tab doesn't wait.
+        let tab = self.tab_pressed.load(Ordering::SeqCst);
+        match self.waiting.take_if(|p| tab || Instant::now() >= p.deadline) {
+            Some(Pause { line, pos, .. }) => {
+                self.due = Some((line, pos));
+                CompletionStatus::Ready
+            },
+            None => CompletionStatus::Pending,
+        }
     }
 }
 

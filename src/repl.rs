@@ -21,14 +21,13 @@ use crate::assist::{AutoCompleteMode, CompletionMenu, Docs, Generation, LspCompl
 use crate::config::{Accept, Config, Newline, Popup};
 use crate::highlight::RHighlighter;
 use crate::ide::Ide;
-use crate::jupyter::{Channel, KernelClient, Message};
+use crate::jupyter::{comm_target, Channel, KernelClient, Message};
 use crate::kernel::{SessionEnd, SpawnedKernel, QUIT_GRACE};
 use crate::lsp::{CompletionBackend, LspClient};
 use crate::plots::{
-    detect_image_protocol, inline_image, ImageProtocol, PlotEvent, CommRelay, HELP_COMM_TARGET, VARIABLES_COMM_TARGET,
+    detect_image_protocol, inline_image, ImageProtocol, PlotEvent, CommRelay,
 };
 
-const UI_COMM_TARGET: &str = "positron.ui";
 
 #[derive(Clone)]
 struct RPrompt {
@@ -350,7 +349,6 @@ enum Outcome {
 }
 
 /// A top-level expression and its (row, byte column) extent in the input.
-#[derive(Debug, PartialEq)]
 struct Chunk {
     text: String,
     start: (usize, usize),
@@ -359,8 +357,8 @@ struct Chunk {
 
 fn end_point(code: &str) -> (usize, usize) {
     let rows = code.matches('\n').count();
-    let last = code.rsplit('\n').next().unwrap_or("");
-    (rows, last.len())
+    let last_line_start = code.rfind('\n').map_or(0, |i| i + 1);
+    (rows, code.len() - last_line_start)
 }
 
 /// Shifts a chunk's position by the location of the whole input, giving the
@@ -563,12 +561,12 @@ impl Repl {
         self.sync_plot_size();
         // Opening the help comm starts R's help server and ark's help proxy;
         // help pages then arrive as `show_help` events.
-        let help = self.client.lock().unwrap().open_comm(HELP_COMM_TARGET, json!({}))?;
+        let help = self.client.lock().unwrap().open_comm(comm_target::HELP, json!({}))?;
         self.plots.set_help_comm(&help);
         // The IDE's environment explorer: ark sends the variables of the
         // global env (or the debug frame) and serves `inspect`, `delete`, ...
         if self.ide.is_some() {
-            let variables = self.client.lock().unwrap().open_comm(VARIABLES_COMM_TARGET, json!({}))?;
+            let variables = self.client.lock().unwrap().open_comm(comm_target::VARIABLES, json!({}))?;
             self.plots.set_variables_comm(&variables);
         }
 
@@ -793,7 +791,7 @@ impl Repl {
     fn open_ui_comm(&mut self, waiting: &mut Waiting) -> Result<()> {
         let client = self.client.clone();
         let client = client.lock().unwrap();
-        let comm_id = client.open_comm(UI_COMM_TARGET, json!({ "console_width": self.width }))?;
+        let comm_id = client.open_comm(comm_target::UI, json!({ "console_width": self.width }))?;
         self.ui_comm = Some(comm_id.clone());
         loop {
             if let Some(err) = self.startup_abort(&client) {
@@ -904,7 +902,7 @@ impl Repl {
         let (comm_id, port) = client
             .lock()
             .unwrap()
-            .start_server_comm("ark_dap", Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
+            .start_server_comm(comm_target::ARK_DAP, Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
         self.dap_comm = Some(comm_id);
         ide.send(json!({ "type": "dap_port", "port": port }));
         Ok(())
@@ -921,7 +919,7 @@ impl Repl {
         let (comm_id, port) = client
             .lock()
             .unwrap()
-            .start_server_comm("lsp", Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
+            .start_server_comm(comm_target::LSP, Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
         self.lsp_comm = Some(comm_id);
         LspClient::connect(port, &std::env::current_dir()?)
     }
@@ -989,7 +987,7 @@ impl Repl {
                 },
                 Signal::ExternalBreak(_) => {},
                 Signal::CtrlD => break,
-                _ => continue,
+                _ => {},
             }
         }
         Ok(())
@@ -1255,13 +1253,20 @@ impl Repl {
         match event {
             PlotEvent::None => {},
             PlotEvent::Handled => return,
-            PlotEvent::Image(png) => return self.show_image(&png),
-            PlotEvent::Open { target, title } => return self.open_externally(&target, &title),
+            PlotEvent::Image(png) => {
+                self.show_image(&png);
+                return;
+            },
+            PlotEvent::Open { target, title } => {
+                self.open_externally(&target, &title);
+                return;
+            },
             PlotEvent::Note(note) => {
                 self.screen.clear_prompt();
                 self.screen.finish_line();
                 self.screen.write(note, Some(Color::DarkGray.normal()));
-                return self.screen.finish_line();
+                self.screen.finish_line();
+                return;
             },
         }
         let c = &msg.content;
@@ -1388,7 +1393,7 @@ impl Repl {
 
     /// Positron frontend RPCs (e.g. `View()`, `rstudioapi` shims) arrive on
     /// stdin and block R until answered, so reply with an error.
-    fn decline_rpc(&mut self, client: &KernelClient, msg: &Message) -> Result<()> {
+    fn decline_rpc(&self, client: &KernelClient, msg: &Message) -> Result<()> {
         let method = msg.content["method"].as_str().unwrap_or("this request");
         client.send_with_parent(
             Channel::Stdin,
@@ -1871,7 +1876,7 @@ fn shown_debug_lines(text: &str) -> String {
     }
     messages.retain(|m| !m.contains(".ark_auto_step(") && !m.contains(".ark_breakpoint("));
     let cwd = std::env::current_dir().ok();
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let home = dirs::home_dir();
     messages.iter().map(|m| short_debug_location(m, cwd.as_deref(), home.as_deref())).collect()
 }
 
@@ -1889,11 +1894,12 @@ fn short_debug_location(message: &str, cwd: Option<&std::path::Path>, home: Opti
     }) else {
         return message.to_string();
     };
-    let decoded = percent_decode(&rest[..end]);
-    // `file:///C:/x` on Windows.
-    let decoded = if cfg!(windows) { decoded.trim_start_matches('/').to_string() } else { decoded };
+    // A host other than localhost (`file://server/share`) isn't a local path, so
+    // the message is left as it is.
+    let Some(path) = url::Url::parse(&format!("file://{}", &rest[..end])).ok().and_then(|u| u.to_file_path().ok()) else {
+        return message.to_string();
+    };
     // Compare resolved paths too: on macOS `/var` and `/tmp` lead into `/private`.
-    let path = PathBuf::from(&decoded);
     let paths = [Some(path.clone()), std::fs::canonicalize(&path).ok()];
     let under = |base: Option<&std::path::Path>| {
         let base = base?;
@@ -1908,29 +1914,9 @@ fn short_debug_location(message: &str, cwd: Option<&std::path::Path>, home: Opti
     } else if let Some(relative) = under(home) {
         format!("~/{relative}")
     } else {
-        decoded
+        path.display().to_string()
     };
     format!("debug at {shown}{}", &rest[end..])
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
-        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(b) => {
-                out.push(b);
-                i += 3;
-            },
-            None => {
-                out.push(bytes[i]);
-                i += 1;
-            },
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -2071,6 +2057,10 @@ mod tests {
         assert_eq!(short("debug at file:///home/me/my%20code/a.R#12: f(x)\n"), "debug at ~/my code/a.R#12: f(x)\n");
         assert_eq!(short("debug at file:///tmp/a%23b.R#2: x\n"), "debug at /tmp/a#b.R#2: x\n");
         // Code typed at the console has no file; other lines are left alone.
+        // Not a local path: a UNC host (on Windows it's a share), or no URL at all.
+        if cfg!(unix) {
+            assert_eq!(short("debug at file://server/share/a.R#1: x\n"), "debug at file://server/share/a.R#1: x\n");
+        }
         assert_eq!(short("debug at #1: a\n"), "debug at #1: a\n");
         assert_eq!(short("Called from: g()\n"), "Called from: g()\n");
     }
@@ -2138,19 +2128,6 @@ mod tests {
     }
 
     #[test]
-    fn percent_escapes_are_decoded_leniently() {
-        use super::percent_decode;
-        assert_eq!(percent_decode("a%20b"), "a b");
-        assert_eq!(percent_decode("%C3%A9"), "é");
-        assert_eq!(percent_decode("100%"), "100%");
-        assert_eq!(percent_decode("%zz%4"), "%zz%4");
-        assert_eq!(percent_decode("%41%42"), "AB");
-        // Invalid UTF-8 is replaced, not an error.
-        assert_eq!(percent_decode("%FF"), "\u{FFFD}");
-        assert_eq!(percent_decode(""), "");
-    }
-
-    #[test]
     fn iopub_output_interrupts_line_editing() {
         use super::needs_main_loop;
         let plots = crate::plots::CommRelay::new(None);
@@ -2165,7 +2142,7 @@ mod tests {
         assert!(!needs_main_loop(&dap, Some("other"), &plots));
         assert!(!needs_main_loop(&dap, None, &plots));
         // Anything else is up to the plot relay.
-        let open = msg("comm_open", json!({ "comm_id": "p", "target_name": crate::plots::PLOT_COMM_TARGET }));
+        let open = msg("comm_open", json!({ "comm_id": "p", "target_name": crate::jupyter::comm_target::PLOT }));
         assert!(needs_main_loop(&open, None, &plots));
     }
 

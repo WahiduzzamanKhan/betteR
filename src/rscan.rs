@@ -74,7 +74,7 @@ pub struct Scan {
 /// it matches it; a stray one is ignored.
 pub fn scan(text: &str) -> Scan {
     let mut state = Scan::default();
-    let mut chars = text.char_indices().peekable();
+    let mut chars = text.char_indices();
     // The character before the current one, outside strings and comments.
     let mut prev: Option<char> = None;
     let mut before_prev: Option<char> = None;

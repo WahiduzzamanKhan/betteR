@@ -14,6 +14,19 @@ use sha2::Sha256;
 const DELIMITER: &[u8] = b"<IDS|MSG>";
 const PROTOCOL_VERSION: &str = "5.3";
 
+/// Comm target names, all in one place. The `positron.*` ones are opened by or
+/// for the frontend; `ARK_DAP` and `LSP` are server comms ark opens on request.
+pub mod comm_target {
+    pub const PLOT: &str = "positron.plot";
+    pub const HELP: &str = "positron.help";
+    pub const VARIABLES: &str = "positron.variables";
+    pub const UI: &str = "positron.ui";
+    /// Opened by ark for `View(df)` or a variables `view` request.
+    pub const DATA_EXPLORER: &str = "positron.dataExplorer";
+    pub const ARK_DAP: &str = "ark_dap";
+    pub const LSP: &str = "lsp";
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionInfo {
     pub shell_port: u16,
@@ -288,7 +301,7 @@ impl KernelClient {
         if n == 0 {
             return Ok(None);
         }
-        let ready = items.iter().position(|i| i.is_readable());
+        let ready = items.iter().position(zmq::PollItem::is_readable);
         drop(items);
         match ready {
             Some(i) => Ok(recv_decoded(self.socket(channels[i]), self.key.as_deref())?.map(|msg| (channels[i], msg))),

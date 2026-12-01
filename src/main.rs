@@ -57,6 +57,7 @@ OPTIONS:
 
 Piped stdin (e.g. `echo 'summary(mtcars)' | better`) runs the input and exits.";
 
+#[derive(Default)]
 struct Args {
     connection_file: Option<PathBuf>,
     log: Option<PathBuf>,
@@ -71,17 +72,7 @@ struct Args {
 }
 
 fn parse_args(args_os: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Args>> {
-    let mut args = Args {
-        connection_file: None,
-        log: None,
-        lsp_stdio: false,
-        shutdown: false,
-        ide_port: None,
-        settings: config::Args::default(),
-        print_config: false,
-        reset_config: false,
-        yes: false,
-    };
+    let mut args = Args::default();
     let mut it = args_os;
     while let Some(os_arg) = it.next() {
         let arg = os_arg.to_string_lossy().into_owned();
