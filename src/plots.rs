@@ -18,13 +18,7 @@ use serde_json::{json, Value};
 
 use crate::config::InlinePlots;
 use crate::ide::Ide;
-use crate::jupyter::{Channel, KernelClient, Message};
-
-pub const PLOT_COMM_TARGET: &str = "positron.plot";
-pub const HELP_COMM_TARGET: &str = "positron.help";
-pub const VARIABLES_COMM_TARGET: &str = "positron.variables";
-/// Opened by ark for `View(df)` or a variables `view` request.
-pub const DATA_EXPLORER_COMM_TARGET: &str = "positron.dataExplorer";
+use crate::jupyter::{comm_target, Channel, KernelClient, Message};
 
 /// ark sends plot updates as unpadded base64; strict decoders (terminals,
 /// `atob`) want the padding.
@@ -234,7 +228,7 @@ impl CommRelay {
         let state = self.state();
         let on = |comm: &Option<String>| comm_id.is_some() && comm.as_deref() == comm_id;
         match msg.msg_type() {
-            "comm_open" => c["target_name"] == PLOT_COMM_TARGET || c["target_name"] == DATA_EXPLORER_COMM_TARGET,
+            "comm_open" => c["target_name"] == comm_target::PLOT || c["target_name"] == comm_target::DATA_EXPLORER,
             "comm_msg" if on(&state.ui_comm) => {
                 matches!(method, "show_html_file" | "show_url" | "open_with_system" | "show_message")
             },
@@ -277,7 +271,7 @@ impl CommRelay {
             },
             "comm_msg" if self.state().ui_comm.as_deref() == Some(comm_id) => self.handle_ui(&c["data"]),
             "comm_msg" if self.state().help_comm.as_deref() == Some(comm_id) => self.handle_help(msg),
-            "comm_open" if c["target_name"] == PLOT_COMM_TARGET => {
+            "comm_open" if c["target_name"] == comm_target::PLOT => {
                 self.track_plot(comm_id);
                 self.announce("plot_open", comm_id, &c["data"]["pre_render"])
             },
@@ -307,7 +301,7 @@ impl CommRelay {
             // Data explorer (`View(df)`): the IDE shows the table and queries
             // it with `comm_rpc`; ark sends `schema_update` / `data_update`
             // when the variable changes and closes the comm when it's gone.
-            "comm_open" if c["target_name"] == DATA_EXPLORER_COMM_TARGET => {
+            "comm_open" if c["target_name"] == comm_target::DATA_EXPLORER => {
                 let Some(ide) = self.ide() else {
                     // Nobody can see this table; ark would keep it and
                     // recompute it after every execution.
@@ -318,7 +312,7 @@ impl CommRelay {
                 ide.send(json!({
                     "type": "comm_open",
                     "comm_id": comm_id,
-                    "target": DATA_EXPLORER_COMM_TARGET,
+                    "target": comm_target::DATA_EXPLORER,
                     "data": c["data"],
                 }));
                 PlotEvent::Handled
@@ -805,8 +799,8 @@ mod tests {
         relay.track_plot("p");
         let on = |id: &str, method: &str| comm("comm_msg", json!({ "comm_id": id, "data": { "method": method } }));
         let wakes = |msg: &Message| relay.wants_main_loop(msg);
-        assert!(wakes(&comm("comm_open", json!({ "comm_id": "q", "target_name": PLOT_COMM_TARGET }))));
-        assert!(wakes(&comm("comm_open", json!({ "comm_id": "d", "target_name": DATA_EXPLORER_COMM_TARGET }))));
+        assert!(wakes(&comm("comm_open", json!({ "comm_id": "q", "target_name": comm_target::PLOT }))));
+        assert!(wakes(&comm("comm_open", json!({ "comm_id": "d", "target_name": comm_target::DATA_EXPLORER }))));
         assert!(!wakes(&comm("comm_open", json!({ "comm_id": "x", "target_name": "other" }))));
         assert!(wakes(&on("p", "update")));
         assert!(!wakes(&on("p", "render")));
@@ -890,7 +884,7 @@ mod tests {
         let (relay, rx) = hosted_relay();
         assert!(relay.hosted());
         let pre = json!({ "data": "QQ", "mime_type": "image/png" });
-        let open = comm("comm_open", json!({ "comm_id": "p", "target_name": PLOT_COMM_TARGET, "data": { "pre_render": pre } }));
+        let open = comm("comm_open", json!({ "comm_id": "p", "target_name": comm_target::PLOT, "data": { "pre_render": pre } }));
         assert!(matches!(relay.handle(&open), PlotEvent::Handled));
         let msg = sent(&rx);
         assert_eq!((msg["type"].as_str(), msg["comm_id"].as_str()), (Some("plot_open"), Some("p")));
@@ -923,10 +917,10 @@ mod tests {
     fn standalone_plots_are_drawn_or_ignored() {
         let relay = CommRelay::new(None);
         let pre = json!({ "data": "QQ", "mime_type": "image/png" });
-        let open = comm("comm_open", json!({ "comm_id": "p", "target_name": PLOT_COMM_TARGET, "data": { "pre_render": pre } }));
+        let open = comm("comm_open", json!({ "comm_id": "p", "target_name": comm_target::PLOT, "data": { "pre_render": pre } }));
         assert!(matches!(relay.handle(&open), PlotEvent::Image(data) if data == "QQ=="));
         // Not a PNG: nothing to draw.
-        let svg = comm("comm_open", json!({ "comm_id": "s", "target_name": PLOT_COMM_TARGET, "data": { "pre_render": { "data": "x", "mime_type": "image/svg+xml" } } }));
+        let svg = comm("comm_open", json!({ "comm_id": "s", "target_name": comm_target::PLOT, "data": { "pre_render": { "data": "x", "mime_type": "image/svg+xml" } } }));
         assert!(matches!(relay.handle(&svg), PlotEvent::Handled));
         // Methods other than update and show are swallowed.
         let other = comm("comm_msg", json!({ "comm_id": "s", "data": { "method": "render" } }));
@@ -940,7 +934,7 @@ mod tests {
     fn the_data_viewer_needs_the_ide() {
         // Standalone: a note, and the comm is closed so ark doesn't keep it.
         let relay = CommRelay::new(None);
-        let open = comm("comm_open", json!({ "comm_id": "d", "target_name": DATA_EXPLORER_COMM_TARGET, "data": {} }));
+        let open = comm("comm_open", json!({ "comm_id": "d", "target_name": comm_target::DATA_EXPLORER, "data": {} }));
         assert!(matches!(relay.handle(&open), PlotEvent::Note(_)));
         assert_eq!(*relay.state().pending_closes, ["d"]);
         assert!(relay.console_comms().is_empty());
@@ -949,7 +943,7 @@ mod tests {
         let (relay, rx) = hosted_relay();
         assert!(matches!(relay.handle(&open), PlotEvent::Handled));
         let msg = sent(&rx);
-        assert_eq!((msg["type"].as_str(), msg["target"].as_str()), (Some("comm_open"), Some(DATA_EXPLORER_COMM_TARGET)));
+        assert_eq!((msg["type"].as_str(), msg["target"].as_str()), (Some("comm_open"), Some(comm_target::DATA_EXPLORER)));
         assert_eq!(relay.console_comms(), ["d"]);
         let event = comm("comm_msg", json!({ "comm_id": "d", "data": { "method": "data_update", "params": { "a": 1 } } }));
         assert!(matches!(relay.handle(&event), PlotEvent::Handled));

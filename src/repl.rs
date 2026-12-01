@@ -21,14 +21,13 @@ use crate::assist::{AutoCompleteMode, CompletionMenu, Docs, Generation, LspCompl
 use crate::config::{Accept, Config, Newline, Popup};
 use crate::highlight::RHighlighter;
 use crate::ide::Ide;
-use crate::jupyter::{Channel, KernelClient, Message};
+use crate::jupyter::{comm_target, Channel, KernelClient, Message};
 use crate::kernel::{SessionEnd, SpawnedKernel, QUIT_GRACE};
 use crate::lsp::{CompletionBackend, LspClient};
 use crate::plots::{
-    detect_image_protocol, inline_image, ImageProtocol, PlotEvent, CommRelay, HELP_COMM_TARGET, VARIABLES_COMM_TARGET,
+    detect_image_protocol, inline_image, ImageProtocol, PlotEvent, CommRelay,
 };
 
-const UI_COMM_TARGET: &str = "positron.ui";
 
 #[derive(Clone)]
 struct RPrompt {
@@ -563,12 +562,12 @@ impl Repl {
         self.sync_plot_size();
         // Opening the help comm starts R's help server and ark's help proxy;
         // help pages then arrive as `show_help` events.
-        let help = self.client.lock().unwrap().open_comm(HELP_COMM_TARGET, json!({}))?;
+        let help = self.client.lock().unwrap().open_comm(comm_target::HELP, json!({}))?;
         self.plots.set_help_comm(&help);
         // The IDE's environment explorer: ark sends the variables of the
         // global env (or the debug frame) and serves `inspect`, `delete`, ...
         if self.ide.is_some() {
-            let variables = self.client.lock().unwrap().open_comm(VARIABLES_COMM_TARGET, json!({}))?;
+            let variables = self.client.lock().unwrap().open_comm(comm_target::VARIABLES, json!({}))?;
             self.plots.set_variables_comm(&variables);
         }
 
@@ -793,7 +792,7 @@ impl Repl {
     fn open_ui_comm(&mut self, waiting: &mut Waiting) -> Result<()> {
         let client = self.client.clone();
         let client = client.lock().unwrap();
-        let comm_id = client.open_comm(UI_COMM_TARGET, json!({ "console_width": self.width }))?;
+        let comm_id = client.open_comm(comm_target::UI, json!({ "console_width": self.width }))?;
         self.ui_comm = Some(comm_id.clone());
         loop {
             if let Some(err) = self.startup_abort(&client) {
@@ -904,7 +903,7 @@ impl Repl {
         let (comm_id, port) = client
             .lock()
             .unwrap()
-            .start_server_comm("ark_dap", Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
+            .start_server_comm(comm_target::ARK_DAP, Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
         self.dap_comm = Some(comm_id);
         ide.send(json!({ "type": "dap_port", "port": port }));
         Ok(())
@@ -921,7 +920,7 @@ impl Repl {
         let (comm_id, port) = client
             .lock()
             .unwrap()
-            .start_server_comm("lsp", Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
+            .start_server_comm(comm_target::LSP, Duration::from_secs(15), self.interrupt_check(), |msg| self.handle_iopub(msg))?;
         self.lsp_comm = Some(comm_id);
         LspClient::connect(port, &std::env::current_dir()?)
     }
@@ -2165,7 +2164,7 @@ mod tests {
         assert!(!needs_main_loop(&dap, Some("other"), &plots));
         assert!(!needs_main_loop(&dap, None, &plots));
         // Anything else is up to the plot relay.
-        let open = msg("comm_open", json!({ "comm_id": "p", "target_name": crate::plots::PLOT_COMM_TARGET }));
+        let open = msg("comm_open", json!({ "comm_id": "p", "target_name": crate::jupyter::comm_target::PLOT }));
         assert!(needs_main_loop(&open, None, &plots));
     }
 

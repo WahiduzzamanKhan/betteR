@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::jupyter::{Channel, ConnectionInfo, KernelClient};
+use crate::jupyter::{comm_target, Channel, ConnectionInfo, KernelClient};
 
 pub fn run(info: &ConnectionInfo) -> Result<()> {
     let client = KernelClient::connect(info)?;
     // Longer than the REPL's 60 s and 15 s: the proxy starts while the kernel is still booting.
     client.wait_ready(Some(Duration::from_secs(120)), || None, |_| {})?;
-    let (comm_id, port) = client.start_server_comm("lsp", Duration::from_secs(30), || None, |_| {})?;
+    let (comm_id, port) = client.start_server_comm(comm_target::LSP, Duration::from_secs(30), || None, |_| {})?;
     let tcp = TcpStream::connect(("127.0.0.1", port)).context("connecting to ark LSP")?;
 
     let mut to_server = tcp.try_clone()?;
