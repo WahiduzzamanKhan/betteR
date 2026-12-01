@@ -306,7 +306,8 @@ fn start(
         kernel_name: Some("ark".into()),
     };
     let connection_file = dir.join("kernel.json");
-    write_private(&connection_file, &serde_json::to_vec_pretty(&info)?)?;
+    write_private(&connection_file, &serde_json::to_vec_pretty(&info)?)
+        .with_context(|| format!("writing {}", connection_file.display()))?;
     let auto_log = log_file.is_none();
     let log_file = log_file.unwrap_or_else(|| dir.join("ark.log"));
     // ark appends to its log, so note how much of it is older than this kernel.
