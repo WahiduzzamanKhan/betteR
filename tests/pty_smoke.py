@@ -840,6 +840,18 @@ def hosted_ide():
             ok = t.expect("Ctrl-D quits", READY, TOP, timeout=60)
             check("banner advertises Shift-Enter when the host maps it", ok and "Shift-Enter newline" in ANSI.sub("", t.raw),
                   ANSI.sub("", t.raw))
+            # The IDE learns the prompt at startup too, before any code runs.
+            startup = []
+            if ide:
+                ide.settimeout(30)
+                try:
+                    while not startup or startup[-1].get("type") != "prompt_state":
+                        startup.append(json.loads(ide_lines.readline()))
+                except (OSError, ValueError) as e:
+                    startup.append(repr(e))
+            check("hosted console relays the startup prompt_state to the IDE",
+                  bool(startup) and isinstance(startup[-1], dict) and startup[-1].get("type") == "prompt_state"
+                  and startup[-1]["params"]["input_prompt"].startswith(">"), startup[-3:])
             if ide:
                 t.raw = ""
                 ide.sendall((json.dumps({"type": "execute", "code": 'cat("from the IDE\\n")'}) + "\n").encode())
