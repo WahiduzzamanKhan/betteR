@@ -204,7 +204,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "aether_lsp_utils"
 version = "0.0.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "anyhow",
  "biome_line_index",
@@ -218,7 +218,7 @@ dependencies = [
 [[package]]
 name = "aether_path"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "anyhow",
  "camino",
@@ -291,7 +291,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 [[package]]
 name = "amalthea"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "anyhow",
  "assert_matches",
@@ -305,7 +305,7 @@ dependencies = [
  "hmac",
  "libc",
  "log",
- "nix",
+ "nix 0.32.0",
  "rand",
  "serde",
  "serde_json",
@@ -348,7 +348,7 @@ dependencies = [
 [[package]]
 name = "ark"
 version = "0.1.252"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "actix-web",
  "aether_lsp_utils",
@@ -385,7 +385,7 @@ dependencies = [
  "libr",
  "log",
  "mime_guess",
- "nix",
+ "nix 0.32.0",
  "notify",
  "oak_core",
  "oak_db",
@@ -430,7 +430,7 @@ dependencies = [
 [[package]]
 name = "ark_macros"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -781,7 +781,7 @@ checksum = "4b7118d0221d84fada881b657c2ddb7cd55108db79c8764c9ee212c0c259b783"
 dependencies = [
  "crossbeam-channel",
  "num_cpus",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -1051,7 +1051,7 @@ dependencies = [
  "derive_more",
  "document-features",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rustix",
  "serde",
  "signal-hook",
@@ -1079,9 +1079,9 @@ dependencies = [
 
 [[package]]
 name = "cssparser"
-version = "0.37.0"
+version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c9cdaae01d5ed7882b04d795e7f752f46ff52d2fa3b50a20d28c464510bba98"
+checksum = "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59"
 dependencies = [
  "cssparser-macros",
  "dtoa-short",
@@ -1117,7 +1117,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0b1fab2ae45819af2d0731d60f2afe17227ebb1a1538a236da84c93e9a60162"
 dependencies = [
  "dispatch2",
- "nix",
+ "nix 0.31.3",
  "windows-sys 0.61.2",
 ]
 
@@ -1183,9 +1183,9 @@ dependencies = [
  "cfg-if 1.0.5",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -1684,7 +1684,7 @@ dependencies = [
 [[package]]
 name = "harp"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "anyhow",
  "cfg-if 1.0.5",
@@ -1697,11 +1697,9 @@ dependencies = [
  "libr",
  "log",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.13.0",
  "regex",
  "rust-embed",
- "semver",
- "serde",
  "serde_json",
  "stdext",
  "tracing-error",
@@ -1710,7 +1708,7 @@ dependencies = [
 [[package]]
 name = "harp_macros"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -1792,12 +1790,13 @@ dependencies = [
 
 [[package]]
 name = "html5ever"
-version = "0.39.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a1761807faccc9a19e86944bbf40610014066306f96edcdedc2fb714bcb7b8"
+checksum = "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130"
 dependencies = [
  "log",
  "markup5ever",
+ "memchr",
 ]
 
 [[package]]
@@ -2302,7 +2301,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "libr"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "cfg-if 1.0.5",
  "libc",
@@ -2376,6 +2375,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2396,9 +2404,9 @@ dependencies = [
 
 [[package]]
 name = "markup5ever"
-version = "0.39.0"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7122d987ec5f704ee56f6e5b41a7d93722e9aae27ae07cafa4036c4d3f9757de"
+checksum = "0ab3dc68ac4a0f5719e560136778c1ee716e296030d75dbd4484e37e39e3a842"
 dependencies = [
  "log",
  "tendril",
@@ -2493,6 +2501,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if 1.0.5",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "notify"
 version = "8.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2558,7 +2578,7 @@ dependencies = [
 [[package]]
 name = "oak_cache"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "anyhow",
  "etcetera",
@@ -2570,7 +2590,7 @@ dependencies = [
 [[package]]
 name = "oak_core"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "air_r_syntax",
  "anyhow",
@@ -2580,7 +2600,7 @@ dependencies = [
 [[package]]
 name = "oak_db"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "aether_path",
  "air_r_parser",
@@ -2605,7 +2625,7 @@ dependencies = [
 [[package]]
 name = "oak_ide"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "air_r_syntax",
  "anyhow",
@@ -2619,7 +2639,7 @@ dependencies = [
 [[package]]
 name = "oak_index_vec"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "biome_text_size",
  "oak_core",
@@ -2628,7 +2648,7 @@ dependencies = [
 [[package]]
 name = "oak_package_metadata"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "air_r_parser",
  "air_r_syntax",
@@ -2642,17 +2662,16 @@ dependencies = [
 [[package]]
 name = "oak_r_process"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "anyhow",
- "log",
  "tempfile",
 ]
 
 [[package]]
 name = "oak_scan"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "aether_path",
  "camino",
@@ -2673,9 +2692,8 @@ dependencies = [
 [[package]]
 name = "oak_semantic"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
- "air_r_parser",
  "air_r_syntax",
  "anyhow",
  "biome_rowan",
@@ -2684,7 +2702,6 @@ dependencies = [
  "log",
  "oak_core",
  "oak_index_vec",
- "oak_package_metadata",
  "rustc-hash",
  "salsa",
  "smallvec",
@@ -2695,7 +2712,7 @@ dependencies = [
 [[package]]
 name = "oak_source"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2709,7 +2726,7 @@ dependencies = [
 [[package]]
 name = "oak_srcref"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "anyhow",
  "hex",
@@ -2842,8 +2859,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -2854,7 +2881,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if 1.0.5",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link",
 ]
@@ -2873,9 +2912,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phf"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1562dc717473dbaa4c1f85a36410e03c047b2e7df7f45ee938fbef64ae7fadf"
+checksum = "010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6"
 dependencies = [
  "phf_macros",
  "phf_shared",
@@ -2884,9 +2923,9 @@ dependencies = [
 
 [[package]]
 name = "phf_codegen"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49aa7f9d80421bca176ca8dbfebe668cc7a2684708594ec9f3c0db0805d5d6e1"
+checksum = "41b585a510fb76fdebead6897982ef2a03a21d8e6cbcca904999742a4afc6ffe"
 dependencies = [
  "phf_generator",
  "phf_shared",
@@ -2894,9 +2933,9 @@ dependencies = [
 
 [[package]]
 name = "phf_generator"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "135ace3a761e564ec88c03a77317a7c6b80bb7f7135ef2544dbe054243b89737"
+checksum = "aeb62e0959d5a1bebc965f4d15d9e2b7cea002b6b0f5ba8cde6cc26738467100"
 dependencies = [
  "fastrand",
  "phf_shared",
@@ -2904,9 +2943,9 @@ dependencies = [
 
 [[package]]
 name = "phf_macros"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "812f032b54b1e759ccd5f8b6677695d5268c588701effba24601f6932f8269ef"
+checksum = "5fa8d0ca26d424d27630da600c6624696e7dec8bf7b3b492b383c5dc49e5e085"
 dependencies = [
  "phf_generator",
  "phf_shared",
@@ -2917,9 +2956,9 @@ dependencies = [
 
 [[package]]
 name = "phf_shared"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e57fef6bc5981e38c2ce2d63bfa546861309f875b8a75f092d1d54ae2d64f266"
+checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
 dependencies = [
  "siphasher",
 ]
@@ -3115,6 +3154,15 @@ name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -3431,7 +3479,7 @@ dependencies = [
  "indexmap 2.14.2",
  "intrusive-collections",
  "inventory",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "rayon",
  "rustc-hash",
@@ -3501,9 +3549,9 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scraper"
-version = "0.27.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdd0be4d296f048bfb06dd01bbc80ef789ddd2e55583e8d2e6b804942abfabc2"
+checksum = "6844b5f49a5579f12ba4f89d9f7eec6d71889e4aa0bc7181821040ce66f08fff"
 dependencies = [
  "cssparser",
  "ego-tree",
@@ -3511,22 +3559,19 @@ dependencies = [
  "html5ever",
  "precomputed-hash",
  "selectors",
- "tendril",
 ]
 
 [[package]]
 name = "selectors"
-version = "0.38.0"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8adfa1c298912827b8a28b223b3b874357397ae706e6190acd9bf28cee99114d"
+checksum = "8322aebea94a6cc288ff884e8a49bdbceef60206c400c6c46d22e62fc4fd91a6"
 dependencies = [
  "bitflags 2.13.2",
  "cssparser",
  "derive_more",
  "log",
  "new_debug_unreachable",
- "phf",
- "phf_codegen",
  "precomputed-hash",
  "rustc-hash",
  "servo_arc",
@@ -3660,9 +3705,9 @@ dependencies = [
 
 [[package]]
 name = "servo_arc"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "170fb83ab34de17dc69aa7c67482b22218ddb85da56546f9bd6b929e32a05930"
+checksum = "b4eceb519ec34d8290aaf6e46f435102f2bfa63f22b05a144fb16ab266d3b198"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -3813,7 +3858,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "stdext"
 version = "0.1.0"
-source = "git+https://github.com/posit-dev/ark?rev=042c3695d124e0d452e6fdcdd213ea87a5b179ad#042c3695d124e0d452e6fdcdd213ea87a5b179ad"
+source = "git+https://github.com/posit-dev/ark?rev=ab6aa9adff6965dc789db3a9fd3277ad396711cb#ab6aa9adff6965dc789db3a9fd3277ad396711cb"
 dependencies = [
  "anyhow",
  "log",
@@ -3827,21 +3872,21 @@ checksum = "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520"
 
 [[package]]
 name = "string_cache"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a18596f8c785a729f2819c0f6a7eae6ebeebdfffbfe4214ae6b087f690e31901"
+checksum = "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6"
 dependencies = [
  "new_debug_unreachable",
- "parking_lot",
+ "parking_lot 0.12.5",
  "phf_shared",
  "precomputed-hash",
 ]
 
 [[package]]
 name = "string_cache_codegen"
-version = "0.6.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "585635e46db231059f76c5849798146164652513eb9e8ab2685939dd90f29b69"
+checksum = "928dcdf75e47626b3617a976ec205d9f057584c371c1f23b782129268d0e6edc"
 dependencies = [
  "phf_generator",
  "phf_shared",
@@ -4137,7 +4182,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -4395,13 +4440,14 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter"
-version = "0.24.7"
+version = "0.26.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5387dffa7ffc7d2dae12b50c6f7aab8ff79d6210147c6613561fc3d474c6f75"
+checksum = "17ebdd3a5a7e28a1890b876fdbd0c3c0fe0a6336cffaa104f11b9f720c9daa29"
 dependencies = [
  "cc",
  "regex",
  "regex-syntax",
+ "serde_json",
  "streaming-iterator",
  "tree-sitter-language",
 ]
@@ -4689,7 +4735,7 @@ checksum = "c62b7f338e4397a45d054c15a2b36a93d57cccdda7be11a7d7b045d47b5e70ce"
 dependencies = [
  "futures",
  "js-sys",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "slab",
  "wasm-bindgen",
@@ -4707,9 +4753,9 @@ dependencies = [
 
 [[package]]
 name = "web_atoms"
-version = "0.2.6"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba8b815c1b593dc0baf78dd0f4fc8fdb2de53198fb1163738093e9a311c33fb3"
+checksum = "7572660c8890448ba236b7376f27e389c6a7e1c70195622faced601f855c0ada"
 dependencies = [
  "phf",
  "phf_codegen",
