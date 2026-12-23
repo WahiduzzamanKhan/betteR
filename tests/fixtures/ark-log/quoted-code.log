@@ -1,0 +1,10 @@
+  2026-11-21T09:51:39.635833Z ERROR  Panic! In file '/github/home/.cargo/git/checkouts/ark/crates/ark/src/console/console_repl.rs' at line 499: Failed to load R modules: Error evaluating 'import_positron(exprs = structure(expression(env_bind_force <- function(env,
+    name, value) {
+    invisible(original)
+}), srcfile = <environment>, wholeSrcref = structure(c(1L, 0L,
+25L, 0L, 0L, 0L, 1L, 25L), srcfile = <environment>, class = "srcref")))': .onLoad failed in loadNamespace() for 'utils', details:
+  call: system(paste(which, shQuote(names[i])), intern = TRUE, ignore.stderr = TRUE)
+  error: error in running command: 'Function not implemented'
+
+R backtrace:
+0. runHook(".onLoad", env, package.lib, package)

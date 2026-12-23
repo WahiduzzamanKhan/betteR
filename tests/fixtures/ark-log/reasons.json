@@ -1,0 +1,12 @@
+{
+  "unsupported-r.log": "Unsupported R version 4.1.2. Ark requires R >= 4.2.0",
+  "no-r-home.log": "Can't set up `R_HOME`: Can't find R or `R_HOME`: No such file or directory (os error 2)",
+  "quoted-code.log": "Failed to load R modules: .onLoad failed in loadNamespace() for 'utils', details: call: system(paste(which, shQuote(names[i])), intern = TRUE, ignore.stderr = TRUE) error: error in running command: 'Function not implemented'",
+  "quoted-code-and-error-with-quote-colon.log": "Failed to load R modules: .onLoad failed in loadNamespace() for 'utils': details: can't find 'which': no such file",
+  "error-without-panic.log": "Can't connect",
+  "info-mentions-error.log": null,
+  "error-then-info-mentions-error.log": "Can't connect",
+  "clean.log": null,
+  "empty.log": null,
+  "two-panics.log": "Unsupported R version 4.1.2. Ark requires R >= 4.2.0"
+}

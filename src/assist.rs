@@ -5,20 +5,38 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use nu_ansi_term::{Color, Style};
 use reedline::{
-    Completer, EditCommand, EditMode, Editor, EventStatus, Menu, MenuEvent, MenuSettings, Painter, PromptEditMode,
+    CompletionResult, CompletionStatus, Completer, EditCommand, EditMode, Editor, EventStatus, Menu, MenuEvent, MenuSettings, Painter, PromptEditMode,
     ReedlineEvent, ReedlineRawEvent, StatusLine, Suggestion,
 };
 use serde_json::Value;
+use unicode_width::UnicodeWidthChar;
 
-use crate::help_box::{beside, help_from_markdown, render_box, visible_width, wrap, Help, Side, Span, BOX_FRAME};
-use crate::lsp::{kind_label, CompletionBackend};
+use crate::help_box::{beside, help_from_markdown, render_box, visible_width, wrap, Help, Side, StyledText, BOX_FRAME};
+use crate::lsp::{ranked_suggestions, CompletionBackend};
+use crate::rscan::{self, is_ident, word_start, Bracket, Quote};
 
 pub const COMPLETION_MENU: &str = "completion_menu";
+
+/// Counts the times R may have changed what is defined: each run of code, and
+/// each request the kernel finishes for any client. Completions, signatures
+/// and help are reused only while it stays the same.
+#[derive(Clone, Default)]
+pub struct Generation(Arc<AtomicU64>);
+
+impl Generation {
+    pub fn advance(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 /// How long a signature lookup may hold up redrawing the prompt.
 const SIGNATURE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -28,8 +46,9 @@ const SIGNATURE_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct CodeContext {
     /// Inside a string or a comment, where completions would be noise.
     pub in_string_or_comment: bool,
-    /// The quote of the string the cursor is in, if any.
-    pub open_quote: Option<char>,
+    /// What would end the string the cursor is in (its quote, or for a raw
+    /// string `)"` and the like), if any.
+    pub string_close: Option<String>,
     /// The innermost function call whose parentheses enclose the cursor.
     pub call: Option<Call>,
 }
@@ -38,58 +57,19 @@ pub struct CodeContext {
 pub struct Call {
     /// Byte offset of the call's `(`.
     pub open: usize,
-    /// The called function, e.g. `mean` or `stats::sd`.
-    pub function: String,
     /// Which argument the cursor is in (0-based, by commas).
     pub arg_index: usize,
     /// The name given to the current argument (`na.rm = ...`), if any.
     pub arg_name: Option<String>,
 }
 
-fn is_ident(c: char) -> bool {
-    c.is_alphanumeric() || c == '.' || c == '_'
-}
-
 /// Scans R code up to `pos`: strings, comments and bracket nesting.
 pub fn code_context(text: &str, pos: usize) -> CodeContext {
-    // (bracket, byte offset, argument index, start of the current argument)
-    let mut stack: Vec<(char, usize, usize, usize)> = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut comment = false;
-    let mut chars = text[..pos].char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if comment {
-            comment = c != '\n';
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == '\\' {
-                chars.next();
-            } else if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' | '`' => quote = Some(c),
-            '#' => comment = true,
-            '(' | '[' | '{' => stack.push((c, i, 0, i + 1)),
-            ')' | ']' | '}' => {
-                stack.pop();
-            },
-            ',' => {
-                if let Some(top) = stack.last_mut() {
-                    top.2 += 1;
-                    top.3 = i + 1;
-                }
-            },
-            _ => {},
-        }
-    }
+    let scan = rscan::scan(&text[..pos]);
     // Backticks quote names, not text: completing inside them is fine.
-    let in_string_or_comment = comment || matches!(quote, Some('"' | '\''));
-    let call = match stack.last() {
-        Some(&('(', open, arg_index, arg_start)) if !in_string_or_comment => {
+    let in_string_or_comment = scan.comment || scan.quote.as_ref().is_some_and(Quote::is_string);
+    let call = match scan.brackets.last() {
+        Some(&Bracket { open: '(', at: open, commas: arg_index, arg_start }) if !in_string_or_comment => {
             let before = text[..open].trim_end();
             let start = before
                 .char_indices()
@@ -107,69 +87,55 @@ pub fn code_context(text: &str, pos: usize) -> CodeContext {
                     .filter(|(_, rest)| !rest.starts_with('='))
                     .map(|(name, _)| name.trim().to_string())
                     .filter(|name| !name.is_empty() && name.chars().all(is_ident));
-                Call { open, function, arg_index, arg_name }
+                Call { open, arg_index, arg_name }
             })
         },
         _ => None,
     };
-    let open_quote = quote.filter(|q| *q != '`');
-    CodeContext { in_string_or_comment, open_quote, call }
+    let string_close = scan.quote.filter(Quote::is_string).map(|q| q.close());
+    CodeContext { in_string_or_comment, string_close, call }
 }
 
 /// `text` with whatever it leaves open (a string, brackets) closed at the end.
 pub fn close_brackets(text: &str) -> String {
-    let mut open: Vec<char> = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut comment = false;
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if comment {
-            comment = c != '\n';
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == '\\' {
-                chars.next();
-            } else if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' | '`' => quote = Some(c),
-            '#' => comment = true,
-            '(' => open.push(')'),
-            '[' => open.push(']'),
-            '{' => open.push('}'),
-            ')' | ']' | '}' if open.last() == Some(&c) => {
-                open.pop();
-            },
-            _ => {},
-        }
-    }
+    let scan = rscan::scan(text);
     let mut out = text.to_string();
-    if comment {
+    if scan.comment {
         out.push('\n');
     }
-    out.extend(quote);
-    out.extend(open.iter().rev());
+    if let Some(quote) = &scan.quote {
+        out.push_str(&quote.close());
+    }
+    out.extend(scan.brackets.iter().rev().map(Bracket::close));
     out
 }
 
 /// Emacs editing, plus: completion opens by itself as you type a name, or
 /// right after `$`, `@` and `::` (the completer decides whether there is
-/// anything worth showing). Tab presses are noted for the completer, which
-/// offers suggestions for shorter prefixes when asked explicitly.
+/// anything worth showing, and when). Tab presses are noted for the completer,
+/// which offers suggestions for shorter prefixes when asked explicitly.
 pub struct AutoCompleteMode<M: EditMode> {
     inner: M,
     tab_pressed: Arc<AtomicBool>,
     /// In Ctrl-R history search, which ignores `Multiple` events.
     searching: bool,
+    /// `completion.popup = "typing"`; otherwise only Tab opens the menu.
+    as_you_type: bool,
 }
 
 impl<M: EditMode> AutoCompleteMode<M> {
-    pub fn new(inner: M, tab_pressed: Arc<AtomicBool>) -> Self {
-        Self { inner, tab_pressed, searching: false }
+    pub fn new(inner: M, tab_pressed: Arc<AtomicBool>, as_you_type: bool) -> Self {
+        Self { inner, tab_pressed, searching: false, as_you_type }
+    }
+}
+
+/// Whether a key's event ends with Enter: `Multiple([Esc, Enter])`, or that
+/// as the fallback of `UntilFound` (with `completion.accept = "enter"`).
+fn runs_line(event: &ReedlineEvent) -> bool {
+    match event {
+        ReedlineEvent::Multiple(events) => events.contains(&ReedlineEvent::Enter),
+        ReedlineEvent::UntilFound(events) => events.iter().any(runs_line),
+        _ => false,
     }
 }
 
@@ -186,10 +152,7 @@ impl<M: EditMode> EditMode for AutoCompleteMode<M> {
         if self.searching {
             // Typed letters must reach the search term unwrapped, and Enter
             // (bound as Esc + Enter, to close a menu first) must take the match.
-            let parsed = match parsed {
-                ReedlineEvent::Multiple(events) if events.contains(&ReedlineEvent::Enter) => ReedlineEvent::Enter,
-                other => other,
-            };
+            let parsed = if runs_line(&parsed) { ReedlineEvent::Enter } else { parsed };
             self.searching = !matches!(
                 parsed,
                 ReedlineEvent::Enter
@@ -206,7 +169,8 @@ impl<M: EditMode> EditMode for AutoCompleteMode<M> {
         self.searching = parsed == ReedlineEvent::SearchHistory;
         match &parsed {
             ReedlineEvent::Edit(commands)
-                if matches!(commands.as_slice(), [EditCommand::InsertChar(c)] if is_ident(*c) || matches!(c, '$' | '@' | ':')) =>
+                if self.as_you_type
+                    && matches!(commands.as_slice(), [EditCommand::InsertChar(c)] if is_ident(*c) || matches!(c, '$' | '@' | ':')) =>
             {
                 ReedlineEvent::Multiple(vec![parsed, ReedlineEvent::Menu(COMPLETION_MENU.into())])
             },
@@ -231,6 +195,27 @@ pub struct Docs {
     pub items: Vec<Value>,
     /// The help for each item fetched so far, by [`doc_key`].
     pub help: HashMap<String, Help>,
+    /// The [`Generation`] `help` was fetched in.
+    pub generation: u64,
+    /// When help for an item last failed to arrive (a timeout, an error). Such
+    /// items aren't kept in `help`, and are asked again only after a pause.
+    pub help_failed: HashMap<String, Instant>,
+}
+
+/// How long to wait before asking again for an answer that failed.
+const RETRY_AFTER: Duration = Duration::from_secs(3);
+
+impl Docs {
+    /// Records the items behind new suggestions, dropping help fetched before
+    /// R last changed what's defined: a redefined function has a new signature.
+    pub fn set_items(&mut self, items: Vec<Value>, generation: u64) {
+        if self.generation != generation {
+            self.help.clear();
+            self.help_failed.clear();
+            self.generation = generation;
+        }
+        self.items = items;
+    }
 }
 
 pub type SharedDocs = Arc<Mutex<Docs>>;
@@ -289,14 +274,17 @@ pub struct CompletionMenu<M: Menu> {
 
 /// The selected suggestion's help, wrapped to fit beside the list.
 struct HelpBox {
-    lines: Vec<Vec<Span>>,
+    lines: Vec<Vec<StyledText>>,
     side: Side,
 }
 
 /// Widest the help box gets, border included.
 const HELP_MAX_WIDTH: usize = 76;
-/// Narrower than this, there's no room for a useful help box.
-const HELP_MIN_WIDTH: usize = 28;
+/// The help box goes right of the list when at least this much room is left
+/// there, else on whichever side has more.
+const PREFER_RIGHT_WIDTH: usize = 28;
+/// Narrower than this (border included), there's no room for a useful help box.
+const MIN_BOX_WIDTH: usize = 20;
 /// Tallest the help box gets, border included.
 const HELP_MAX_ROWS: usize = 16;
 
@@ -347,44 +335,60 @@ impl<M: Menu> CompletionMenu<M> {
     }
 
     /// Fetches help for the selected suggestion if it has none yet.
-    fn fetch_selected_help(&mut self, editor: &Editor) {
+    fn fetch_selected_help(&self, editor: &Editor) {
         let Some(selected) = self.selected.filter(|&i| i < self.inner.get_values().len()) else {
             return;
         };
         let item = {
             let docs = self.docs.lock().unwrap();
             match docs.items.get(selected) {
-                Some(item) if !docs.help.contains_key(&doc_key(item)) => item.clone(),
+                Some(item)
+                    if !docs.help.contains_key(&doc_key(item))
+                        && docs.help_failed.get(&doc_key(item)).is_none_or(|at| at.elapsed() >= RETRY_AFTER) =>
+                {
+                    item.clone()
+                },
                 _ => return,
             }
         };
         let namespace = namespace_before(editor.get_buffer(), self.inner.get_values()[selected].span.start);
         let help = self.help_for(&item, namespace.as_deref());
-        // Kept even when empty, so nothing is asked twice.
-        self.docs.lock().unwrap().help.insert(doc_key(&item), help);
+        let mut docs = self.docs.lock().unwrap();
+        match help {
+            // Kept even when empty (an answer: there's no help), so nothing is
+            // asked twice. A failure (timeout, error) isn't an answer: it's
+            // asked again after a pause.
+            Some(help) => {
+                docs.help_failed.remove(&doc_key(&item));
+                docs.help.insert(doc_key(&item), help);
+            },
+            None => {
+                docs.help_failed.insert(doc_key(&item), Instant::now());
+            },
+        }
     }
 
     /// The help for `item`: from its help page if it has one, with its
     /// signature in place of a usage it doesn't list (functions only).
-    fn help_for(&self, item: &Value, namespace: Option<&str>) -> Help {
+    fn help_for(&self, item: &Value, namespace: Option<&str>) -> Option<Help> {
         let label = item["label"].as_str().unwrap_or_default();
-        let resolved = self.backend.resolve(item, RESOLVE_TIMEOUT).ok();
-        let markdown = resolved.as_ref().and_then(|r| {
-            r["documentation"]["value"].as_str().or_else(|| r["documentation"].as_str()).map(str::to_string)
-        });
+        let resolved = self.backend.resolve(item, RESOLVE_TIMEOUT).ok()?;
+        let markdown = resolved["documentation"]["value"]
+            .as_str()
+            .or_else(|| resolved["documentation"].as_str())
+            .map(str::to_string);
         let help = markdown.as_deref().map(|md| help_from_markdown(label, md)).unwrap_or_default();
         let is_function = matches!(item["kind"].as_u64(), Some(2 | 3));
         if !is_function || help.has_usage {
-            return help;
+            return Some(help);
         }
         // No usage on a help page (a function defined in the session, an S3
         // method listed under its generic): ask for its signature instead.
         let call = format!("{}{label}()", namespace.map(|ns| format!("{ns}::")).unwrap_or_default());
-        let signature = self
-            .backend
-            .signature(&call, call.len() - 1, RESOLVE_TIMEOUT)
-            .ok()
-            .and_then(|h| h["signatures"][0]["label"].as_str().map(str::to_string))
+        let signature = self.backend.signature(&call, call.len() - 1, RESOLVE_TIMEOUT).ok()?;
+        let signature = signature["signatures"][0]["label"]
+            .as_str()
+            .map(str::to_string)
             // ark labels the signature with the call as written: drop the `pkg::`.
             .map(|label| {
                 label
@@ -392,7 +396,7 @@ impl<M: Menu> CompletionMenu<M> {
                     .filter(|(ns, _)| !ns.contains('('))
                     .map_or(label.clone(), |(_, rest)| rest.trim_start_matches(':').to_string())
             });
-        help.with_usage(signature.as_slice())
+        Some(help.with_usage(signature.as_slice()))
     }
 
     /// Lays out the selected suggestion's help beside the list: on the right
@@ -421,13 +425,13 @@ impl<M: Menu> CompletionMenu<M> {
         let screen = painter.screen_width() as usize;
         let room_right = screen.saturating_sub(right_edge + 1);
         let room_left = indent.saturating_sub(1);
-        let (side, room) = if room_right >= HELP_MIN_WIDTH || room_right >= room_left {
+        let (side, room) = if room_right >= PREFER_RIGHT_WIDTH || room_right >= room_left {
             (Side::Right, room_right)
         } else {
             (Side::Left, room_left)
         };
         let width = room.min(HELP_MAX_WIDTH);
-        if width < HELP_MIN_WIDTH.min(16) + BOX_FRAME {
+        if width < MIN_BOX_WIDTH {
             return;
         }
         let lines = wrap(&help, width - BOX_FRAME);
@@ -569,17 +573,233 @@ impl<M: Menu> Menu for CompletionMenu<M> {
     }
 }
 
+/// When completion as you type shows suggestions (`completion.min_chars` and
+/// `completion.delay_ms`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trigger {
+    /// Name characters before the cursor.
+    pub min_chars: usize,
+    /// How long typing must pause first.
+    pub delay: Duration,
+}
+
+/// Completion as you type gives up quickly rather than stall typing.
+const AUTO_TIMEOUT: Duration = Duration::from_millis(800);
+const EXPLICIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The server's answer for one word, narrowed locally as the word grows, until
+/// code runs.
+struct Cached {
+    /// The text before the word: the word's context.
+    before: String,
+    prefix: String,
+    items: Vec<Value>,
+    /// The [`Generation`] it was asked in.
+    generation: u64,
+}
+
+pub struct LspCompleter {
+    backend: CompletionBackend,
+    /// Help for the suggestions, shared with the menu that fetches it.
+    docs: SharedDocs,
+    /// Set (by the edit mode) when Tab asked for completions.
+    tab_pressed: Arc<AtomicBool>,
+    /// Counts the completion menu's openings, odd while open (kept by the menu).
+    menu_openings: Arc<AtomicU64>,
+    /// The word context Tab was pressed in, and the menu opening it led to:
+    /// while that menu stays open there, any prefix gets suggestions.
+    explicit: Option<(String, u64)>,
+    cache: Option<Cached>,
+    generation: Generation,
+    trigger: Trigger,
+    /// The pause being waited for, and the line and cursor it is for.
+    waiting: Option<Pause>,
+    /// The line and cursor whose pause has passed.
+    due: Option<(String, usize)>,
+    /// The menu opening that has shown suggestions: no more waiting in it.
+    shown_in: Option<u64>,
+}
+
+/// A pause in typing being waited for before completions are asked for.
+struct Pause {
+    deadline: Instant,
+    /// The line and cursor it is for.
+    line: String,
+    pos: usize,
+}
+
+impl LspCompleter {
+    pub fn new(
+        backend: CompletionBackend,
+        docs: SharedDocs,
+        tab_pressed: Arc<AtomicBool>,
+        menu_openings: Arc<AtomicU64>,
+        generation: Generation,
+        trigger: Trigger,
+    ) -> Self {
+        Self {
+            backend,
+            docs,
+            tab_pressed,
+            menu_openings,
+            explicit: None,
+            cache: None,
+            generation,
+            trigger,
+            waiting: None,
+            due: None,
+            shown_in: None,
+        }
+    }
+
+    /// The suggestions for `items`; notes which item each came from, for the
+    /// menu to show its help.
+    fn suggestions(&self, line: &str, pos: usize, items: &[Value]) -> Vec<Suggestion> {
+        let ranked = ranked_suggestions(line, pos, items);
+        let items = ranked.iter().map(|(_, item)| (*item).clone()).collect();
+        self.docs.lock().unwrap().set_items(items, self.generation.current());
+        ranked.into_iter().map(|(suggestion, _)| suggestion).collect()
+    }
+
+    /// Whether completion as you type has anything worth showing here: a name
+    /// of at least `min_chars` characters, or right after `$`, `@` or `::`;
+    /// never inside strings or comments.
+    fn wanted(line: &str, start: usize, pos: usize, min_chars: usize) -> bool {
+        let before = &line[..start];
+        let prefix = &line[start..pos];
+        if prefix.starts_with(|c: char| c.is_ascii_digit()) || code_context(line, pos).in_string_or_comment {
+            return false;
+        }
+        prefix.chars().count() >= min_chars || before.ends_with('$') || before.ends_with('@') || before.ends_with("::")
+    }
+}
+
+impl Completer for LspCompleter {
+    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+        let start = word_start(line, pos);
+        let before = &line[..start];
+        let prefix = &line[start..pos];
+        let opening = self.menu_openings.load(Ordering::SeqCst);
+        if self.tab_pressed.swap(false, Ordering::SeqCst) {
+            self.explicit = Some((before.to_string(), opening));
+        }
+        let explicit = self.explicit.as_ref().is_some_and(|(b, o)| b == before && *o == opening);
+        if !explicit && !Self::wanted(line, start, pos, self.trigger.min_chars) {
+            self.waiting = None;
+            self.docs.lock().unwrap().items.clear();
+            return CompletionResult::fresh(Vec::new());
+        }
+        // With a delay, a menu that hasn't shown anything yet stays empty
+        // until typing pauses: `poll_completion` then has reedline ask again.
+        // Once it shows suggestions, they follow the typing at once.
+        if !explicit && !self.trigger.delay.is_zero() && self.shown_in != Some(opening) {
+            let here = (line.to_string(), pos);
+            if self.due.take().is_none_or(|due| due != here) {
+                self.waiting = Some(Pause { deadline: Instant::now() + self.trigger.delay, line: here.0, pos: here.1 });
+                return CompletionResult::Pending;
+            }
+        }
+        self.waiting = None;
+        let result = self.lookup(line, pos, before, prefix, explicit);
+        if !result.suggestions().is_empty() {
+            self.shown_in = Some(opening);
+        }
+        result
+    }
+
+    fn poll_completion(&mut self) -> CompletionStatus {
+        if self.waiting.is_none() {
+            return CompletionStatus::Idle;
+        }
+        // Tab doesn't wait.
+        let tab = self.tab_pressed.load(Ordering::SeqCst);
+        match self.waiting.take_if(|p| tab || Instant::now() >= p.deadline) {
+            Some(Pause { line, pos, .. }) => {
+                self.due = Some((line, pos));
+                CompletionStatus::Ready
+            },
+            None => CompletionStatus::Pending,
+        }
+    }
+}
+
+impl LspCompleter {
+    /// The suggestions for the word before `pos`, from the cache or ark.
+    fn lookup(&mut self, line: &str, pos: usize, before: &str, prefix: &str, explicit: bool) -> CompletionResult {
+        let generation = self.generation.current();
+        let reusable = self.cache.as_ref().is_some_and(|c| {
+            c.generation == generation && c.before == before && prefix.starts_with(c.prefix.as_str())
+        });
+        if !reusable {
+            self.cache = None;
+            let timeout = if explicit { EXPLICIT_TIMEOUT } else { AUTO_TIMEOUT };
+            // Reedline passes the line only up to the cursor, so a string being
+            // typed is unterminated, and ark offers no file paths for those.
+            let closed;
+            let text = match code_context(line, pos).string_close {
+                Some(close) => {
+                    closed = format!("{line}{close}");
+                    &closed
+                },
+                None => line,
+            };
+            let Ok((items, incomplete)) = self.backend.completions(text, pos, timeout) else {
+                self.docs.lock().unwrap().items.clear();
+                return CompletionResult::fresh(Vec::new());
+            };
+            let suggestions = self.suggestions(line, pos, &items);
+            // An incomplete list must be asked for again as the word grows.
+            if !incomplete {
+                self.cache = Some(Cached {
+                    before: before.to_string(),
+                    prefix: prefix.to_string(),
+                    items,
+                    generation,
+                });
+            }
+            return CompletionResult::fresh(suggestions);
+        }
+        let cached = self.cache.as_ref().expect("reusable cache");
+        CompletionResult::fresh(self.suggestions(line, pos, &cached.items))
+    }
+}
+
+/// What kind of thing a completion is, shown beside the menu until its help
+/// arrives, or instead of help (the package is in the list itself).
+pub fn kind_label(item: &Value) -> Option<String> {
+    let kind = match item["kind"].as_u64() {
+        Some(2 | 3) => Some("function"),
+        Some(5) => Some("column"),
+        Some(6) => Some("variable"),
+        Some(9) => Some("package"),
+        Some(12) => Some("value"),
+        Some(14) => Some("keyword"),
+        Some(15) => Some("snippet"),
+        Some(17) => Some("file"),
+        Some(19) => Some("folder"),
+        Some(21) => Some("constant"),
+        Some(22) => Some("object"),
+        _ => None,
+    };
+    let label = item["label"].as_str().unwrap_or_default();
+    let detail = item["detail"].as_str().filter(|d| *d != label && !d.is_empty());
+    detail.or(kind).map(str::to_string)
+}
+
 /// The signature of the call around the cursor, below the input, with the
 /// current argument highlighted: `mean(x, trim = 0, na.rm = FALSE, ...)`.
 pub struct SignatureLine {
     backend: CompletionBackend,
+    generation: Generation,
     /// What the last lookup was for, and ark's answer.
     cache: Option<(String, Option<Value>)>,
+    /// The key of a lookup that failed, and when: asked again after a pause.
+    failed: Option<(String, Instant)>,
 }
 
 impl SignatureLine {
-    pub fn new(backend: CompletionBackend) -> Self {
-        Self { backend, cache: None }
+    pub fn new(backend: CompletionBackend, generation: Generation) -> Self {
+        Self { backend, generation, cache: None, failed: None }
     }
 }
 
@@ -588,14 +808,35 @@ impl StatusLine for SignatureLine {
         let Some(call) = code_context(line, pos).call else {
             return String::new();
         };
-        // Ark's answer only changes with the call or the argument the cursor is in.
-        let key = format!("{}\u{0}{}\u{0}{:?}", &line[..=call.open], call.arg_index, call.arg_name);
+        // Ark's answer only changes with the call, the argument the cursor is
+        // in, or code that ran since (it may have redefined the function).
+        let key = format!(
+            "{}\u{0}{}\u{0}{:?}\u{0}{}",
+            &line[..=call.open],
+            call.arg_index,
+            call.arg_name,
+            self.generation.current()
+        );
         if self.cache.as_ref().is_none_or(|(k, _)| *k != key) {
             // ark only finds a call that's closed, as it always is in an editor
             // that pairs brackets; at the prompt it's usually still open.
             let closed = close_brackets(line);
-            let help = self.backend.signature(&closed, pos, SIGNATURE_TIMEOUT).ok().filter(|h| !h.is_null());
-            self.cache = Some((key, help));
+            let recently_failed = self.failed.as_ref().is_some_and(|(k, at)| *k == key && at.elapsed() < RETRY_AFTER);
+            if recently_failed {
+                return String::new();
+            }
+            // Only an answer is kept; a failure (timeout, error) is asked again later.
+            match self.backend.signature(&closed, pos, SIGNATURE_TIMEOUT) {
+                Ok(help) => {
+                    self.failed = None;
+                    self.cache = Some((key, Some(help).filter(|h| !h.is_null())));
+                },
+                Err(_) => {
+                    self.cache = None;
+                    self.failed = Some((key, Instant::now()));
+                    return String::new();
+                },
+            }
         }
         let Some(help) = self.cache.as_ref().and_then(|(_, h)| h.as_ref()) else {
             return String::new();
@@ -620,14 +861,35 @@ pub fn render_signature(help: &Value, columns: usize, color: bool) -> String {
         .and_then(|p| parameter_range(label, &p["label"]));
 
     let chars: Vec<(usize, char)> = label.char_indices().collect();
-    let width = columns.saturating_sub(1).max(10);
+    let widths: Vec<usize> = chars.iter().map(|&(_, c)| c.width().unwrap_or(0)).collect();
+    let width = columns.saturating_sub(1);
     let (mut first, mut last) = (0, chars.len());
-    if chars.len() > width {
+    if widths.iter().sum::<usize>() > width {
+        if width < 3 {
+            return String::new();
+        }
         // Keep the active parameter in view, leaving room for an ellipsis at each end.
-        let window = width - 2;
+        let budget = width - 2;
         let focus = range.map_or(0, |(s, _)| chars.iter().position(|&(b, _)| b >= s).unwrap_or(0));
-        first = focus.saturating_sub(window / 3).min(chars.len() - window);
-        last = first + window;
+        let mut before = 0;
+        first = focus;
+        while first > 0 && before + widths[first - 1] <= budget / 3 {
+            first -= 1;
+            before += widths[first];
+        }
+        let mut used = 0;
+        last = first;
+        while last < chars.len() && used + widths[last] <= budget {
+            used += widths[last];
+            last += 1;
+        }
+        // Reached the end: no trailing ellipsis, so use the space to show more before.
+        if last == chars.len() {
+            while first > 0 && used + widths[first - 1] <= budget {
+                first -= 1;
+                used += widths[first];
+            }
+        }
     }
     let text = |from: usize, to: usize| -> String { chars[from..to].iter().map(|&(_, c)| c).collect() };
     let at = |byte: usize| chars.iter().position(|&(b, _)| b >= byte).unwrap_or(chars.len()).clamp(first, last);
@@ -666,18 +928,67 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+
+    #[test]
+    fn only_a_key_ending_in_enter_runs_the_line() {
+        use ReedlineEvent::*;
+        assert!(runs_line(&Multiple(vec![Esc, Enter])));
+        assert!(runs_line(&UntilFound(vec![MenuNext, Multiple(vec![Esc, Enter])])));
+        assert!(!runs_line(&Enter));
+        assert!(!runs_line(&None));
+        assert!(!runs_line(&UntilFound(vec![MenuNext, Esc])));
+    }
+
+    #[test]
+    fn a_parameter_is_found_by_offsets_or_by_text() {
+        let label = "f(x, é = 1)";
+        assert_eq!(parameter_range(label, &json!([2, 3])), Some((2, 3)));
+        assert_eq!(parameter_range(label, &json!("x")), Some((2, 3)));
+        assert_eq!(parameter_range(label, &json!("zzz")), None);
+        // Backwards, past the end, or inside a multibyte character.
+        assert_eq!(parameter_range(label, &json!([5, 2])), None);
+        assert_eq!(parameter_range(label, &json!([0, 99])), None);
+        assert_eq!(parameter_range(label, &json!([5, 6])), None);
+        assert_eq!(parameter_range(label, &json!([1])), None);
+        assert_eq!(parameter_range(label, &json!(null)), None);
+    }
+
+    #[test]
+    fn help_is_dropped_once_code_has_run() {
+        let item = json!({ "label": "f" });
+        let mut docs = Docs::default();
+        docs.set_items(vec![item.clone()], 0);
+        docs.help.insert(doc_key(&item), Help::note("f(a)"));
+        docs.set_items(vec![item.clone()], 0);
+        assert!(docs.help.contains_key(&doc_key(&item)), "same generation keeps help");
+        docs.set_items(vec![item.clone()], 1);
+        assert!(docs.help.is_empty(), "a new generation drops it");
+        assert_eq!(docs.items, vec![item]);
+    }
+
+    #[test]
+    fn failed_help_is_asked_again_only_after_a_pause() {
+        let item = json!({ "label": "f" });
+        let mut docs = Docs::default();
+        docs.help_failed.insert(doc_key(&item), Instant::now());
+        assert!(docs.help_failed.get(&doc_key(&item)).is_some_and(|at| at.elapsed() < RETRY_AFTER));
+        docs.set_items(vec![item.clone()], 1);
+        assert!(docs.help_failed.is_empty(), "a new generation forgets failures");
+    }
+
     #[test]
     fn finds_the_call_and_argument_around_the_cursor() {
         let text = "x <- mean(y, na.rm = ";
         let call = code_context(text, text.len()).call.unwrap();
-        assert_eq!((call.function.as_str(), call.arg_index, call.arg_name.as_deref()), ("mean", 1, Some("na.rm")));
+        assert_eq!((call.arg_index, call.arg_name.as_deref()), (1, Some("na.rm")));
         assert_eq!(call.open, 9);
 
         let text = "stats::sd(c(1, 2), ";
         let call = code_context(text, text.len()).call.unwrap();
-        assert_eq!((call.function.as_str(), call.arg_index), ("stats::sd", 1));
-        // Inside the inner call, it's `c`'s second argument.
-        assert_eq!(code_context(text, 15).call.unwrap().function, "c");
+        assert_eq!((call.open, call.arg_index), (9, 1));
+        // Inside the inner call (`c(`), it's the first argument.
+        let inner = code_context(text, 15).call.unwrap();
+        assert_eq!((inner.open, inner.arg_index), (11, 1));
     }
 
     #[test]
@@ -685,9 +996,11 @@ mod tests {
         assert!(code_context("paste(\"a, (b", 12).in_string_or_comment);
         assert!(code_context("f(x) # mean(", 12).in_string_or_comment);
         assert!(!code_context("`odd name`", 5).in_string_or_comment);
-        assert_eq!(code_context("read.csv('data/", 15).open_quote, Some('\''));
-        assert_eq!(code_context("`odd name", 9).open_quote, None);
-        assert_eq!(code_context("x <- \"a\" # \"", 12).open_quote, None);
+        assert_eq!(code_context("read.csv('data/", 15).string_close.as_deref(), Some("'"));
+        assert_eq!(code_context("read.csv(r\"(data/", 17).string_close.as_deref(), Some(")\""));
+        assert!(code_context("read.csv(r\"(data/", 17).in_string_or_comment);
+        assert_eq!(code_context("`odd name", 9).string_close, None);
+        assert_eq!(code_context("x <- \"a\" # \"", 12).string_close, None);
         assert_eq!(code_context("if (x", 5).call, None);
         assert_eq!(code_context("df[x, ", 6).call, None);
         assert_eq!(code_context("f(x == 1", 8).call.unwrap().arg_name, None);
@@ -708,6 +1021,8 @@ mod tests {
         assert_eq!(close_brackets("f(x) # (oops"), "f(x) # (oops\n");
         assert_eq!(close_brackets("lapply(xs, function(x) {"), "lapply(xs, function(x) {})");
         assert_eq!(close_brackets("mean(x)"), "mean(x)");
+        // In a raw string `\` escapes nothing and `"` alone doesn't end it.
+        assert_eq!(close_brackets("f(r\"(a\\\""), "f(r\"(a\\\")\")");
     }
 
     #[test]
@@ -725,6 +1040,142 @@ mod tests {
         // Too narrow: shortened, but the active parameter stays visible.
         let narrow = render_signature(&help, 20, false);
         assert!(narrow.starts_with('…') && narrow.contains("na.rm"), "{narrow:?}");
-        assert!(narrow.chars().count() <= 20, "{narrow:?}");
+        assert!(unicode_width::UnicodeWidthStr::width(narrow.as_str()) <= 19, "{narrow:?}");
+    }
+
+    #[test]
+    fn signature_fits_by_display_width() {
+        let help = json!({
+            "signatures": [{
+                "label": "f(名前 = 1, 値段 = 2, 説明 = 3, 備考 = 4)",
+                "parameters": [{"label": "名前 = 1"}, {"label": "値段 = 2"}, {"label": "説明 = 3"}, {"label": "備考 = 4"}],
+                "activeParameter": 2,
+            }],
+        });
+        for columns in [3, 4, 5, 8, 12, 20, 25, 31, 80] {
+            let line = render_signature(&help, columns, false);
+            assert!(unicode_width::UnicodeWidthStr::width(line.as_str()) <= columns.saturating_sub(1), "{columns}: {line:?} is {} wide", unicode_width::UnicodeWidthStr::width(line.as_str()));
+        }
+        let line = render_signature(&help, 25, false);
+        assert!(line.contains("説明"), "{line:?}");
+        // The colour codes don't count.
+        let colored = render_signature(&help, 25, true);
+        assert!(crate::help_box::visible_width(&colored) <= 24, "{colored:?}");
+        // Narrower than a window can be: nothing, not an overflow.
+        assert_eq!(render_signature(&help, 2, false), "");
+        let ascii = json!({"signatures": [{"label": "mean(x, trim = 0)"}]});
+        assert!(unicode_width::UnicodeWidthStr::width(render_signature(&ascii, 5, false).as_str()) <= 4);
+    }
+
+    #[test]
+    fn kind_labels_prefer_detail_then_kind() {
+        assert_eq!(kind_label(&json!({"label": "mean", "kind": 3})).as_deref(), Some("function"));
+        assert_eq!(kind_label(&json!({"label": "x", "kind": 6})).as_deref(), Some("variable"));
+        assert_eq!(kind_label(&json!({"label": "dplyr", "kind": 9})).as_deref(), Some("package"));
+        assert_eq!(kind_label(&json!({"label": "x", "kind": 6, "detail": "numeric"})).as_deref(), Some("numeric"));
+        // A detail that repeats the label, or is empty, says nothing.
+        assert_eq!(kind_label(&json!({"label": "x", "kind": 6, "detail": "x"})).as_deref(), Some("variable"));
+        assert_eq!(kind_label(&json!({"label": "x", "kind": 6, "detail": ""})).as_deref(), Some("variable"));
+        assert_eq!(kind_label(&json!({"label": "x", "kind": 99})), None);
+        assert_eq!(kind_label(&json!({"label": "x"})), None);
+    }
+
+    #[test]
+    fn completion_as_you_type_needs_a_name_or_an_accessor() {
+        let wanted = |line: &str, min: usize| LspCompleter::wanted(line, word_start(line, line.len()), line.len(), min);
+        assert!(!wanted("x <- m", 2));
+        assert!(wanted("x <- me", 2));
+        assert!(wanted("x$", 3));
+        assert!(wanted("x@", 3));
+        assert!(wanted("stats::", 3));
+        // Numbers, strings and comments are never completed.
+        assert!(!wanted("x <- 123", 1));
+        assert!(!wanted("x <- \"abc", 1));
+        assert!(!wanted("# abc", 1));
+    }
+
+    /// A completer over a fake IDE that counts the completion requests it gets.
+    fn completer(delay: Duration, items: Value, incomplete: bool) -> (LspCompleter, Arc<std::sync::atomic::AtomicUsize>, Arc<AtomicBool>, Generation) {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let ide = crate::ide::tests::fake_ide(move |msg| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // As the extension forwards the language client's result: a bare list, or a list object.
+            let result = if incomplete { json!({ "items": items, "isIncomplete": true }) } else { items.clone() };
+            json!({ "type": "complete_reply", "id": msg["id"], "items": result })
+        });
+        let tab = Arc::new(AtomicBool::new(false));
+        let generation = Generation::default();
+        let completer = LspCompleter::new(
+            CompletionBackend::Ide(ide),
+            SharedDocs::default(),
+            tab.clone(),
+            Arc::new(AtomicU64::new(1)),
+            generation.clone(),
+            Trigger { min_chars: 2, delay },
+        );
+        (completer, asked, tab, generation)
+    }
+
+    fn values(result: &CompletionResult) -> Vec<String> {
+        result.suggestions().iter().map(|s| s.value.clone()).collect()
+    }
+
+    #[test]
+    fn a_word_is_asked_for_once_and_narrowed_locally() {
+        let items = json!([{"label": "mean"}, {"label": "median"}, {"label": "min"}]);
+        let (mut c, asked, _, generation) = completer(Duration::ZERO, items, false);
+        assert_eq!(values(&c.complete("me", 2)), ["mean", "median"]);
+        assert_eq!(values(&c.complete("mea", 3)), ["mean"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "narrowing the word needs no new request");
+        // A different context, or code having run, asks again.
+        c.complete("f(me", 4);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        generation.advance();
+        c.complete("f(mea", 5);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        // Deleting back past the cached prefix asks again too.
+        c.complete("f(m", 3);
+        c.complete("f(me", 4);
+        assert!(asked.load(Ordering::SeqCst) >= 4);
+    }
+
+    #[test]
+    fn an_incomplete_list_is_asked_for_again_as_the_word_grows() {
+        let items = json!([{"label": "mean"}]);
+        let (mut c, asked, _, _) = completer(Duration::ZERO, items, true);
+        c.complete("me", 2);
+        c.complete("mea", 3);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn short_words_ask_nothing_until_tab() {
+        let (mut c, asked, tab, _) = completer(Duration::ZERO, json!([{"label": "mean"}]), false);
+        assert!(values(&c.complete("m", 1)).is_empty());
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        tab.store(true, Ordering::SeqCst);
+        assert_eq!(values(&c.complete("m", 1)), ["mean"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn typing_must_pause_before_suggestions_show() {
+        let (mut c, asked, tab, _) = completer(Duration::from_millis(50), json!([{"label": "mean"}]), false);
+        assert!(matches!(c.complete("me", 2), CompletionResult::Pending));
+        assert!(matches!(c.poll_completion(), CompletionStatus::Pending));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(matches!(c.poll_completion(), CompletionStatus::Ready));
+        assert_eq!(values(&c.complete("me", 2)), ["mean"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(matches!(c.poll_completion(), CompletionStatus::Idle));
+
+        // Tab doesn't wait.
+        let (mut c, _, tab2, _) = completer(Duration::from_secs(60), json!([{"label": "mean"}]), false);
+        assert!(matches!(c.complete("me", 2), CompletionResult::Pending));
+        tab2.store(true, Ordering::SeqCst);
+        assert!(matches!(c.poll_completion(), CompletionStatus::Ready));
+        drop(tab);
     }
 }

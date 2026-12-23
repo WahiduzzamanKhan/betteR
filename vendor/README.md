@@ -13,6 +13,10 @@ emoji and other characters outside the Basic Multilingual Plane were dropped
 ([#1072](https://github.com/crossterm-rs/crossterm/issues/1072),
 [#848](https://github.com/crossterm-rs/crossterm/issues/848)).
 
+The crate's `Cargo.toml` has one more edit: `[lints.rust] warnings = "allow"`
+(marked "betteR"), so upstream's compiler warnings don't fail the build.
+
 Used through `[patch.crates-io]` in `Cargo.toml`, so reedline gets it too.
-Delete this directory and that entry once a crossterm release includes the fix.
+Check upstream before each release. Delete this directory and that entry once
+a crossterm release includes the fix (#1073).
 crossterm is MIT-licensed; its licence is in `crossterm/LICENSE`.

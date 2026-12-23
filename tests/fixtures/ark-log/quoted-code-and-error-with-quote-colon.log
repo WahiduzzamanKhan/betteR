@@ -1,0 +1,2 @@
+  2026-11-27T10:00:00.000001Z ERROR  Panic! In file '/x/crates/ark/src/console/console_repl.rs' at line 499: Failed to load R modules: Error evaluating 'import_positron(label = "it's: a': b", f = function(x) x)': .onLoad failed in loadNamespace() for 'utils': details: can't find 'which': no such file
+Backtrace:

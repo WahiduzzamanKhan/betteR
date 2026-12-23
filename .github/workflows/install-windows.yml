@@ -8,8 +8,17 @@ on:
     branches: ['**']
     paths:
       - install.ps1
+      # What the script builds from source.
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - resources/manifest/**
+      - vendor/**
       - .github/workflows/install-windows.yml
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,11 +36,20 @@ jobs:
         # installed and R was installed with its installer (registry only).
         fresh: [false, true]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # The runners already have the build tools, so the winget path can't run
+      # here. Check that its command line can't restart the machine unasked.
+      - name: winget install doesn't restart without asking
+        shell: pwsh
+        run: |
+          $line = Select-String -Path install.ps1 -Pattern "'--passive', '--wait'" | Select-Object -First 1
+          if (-not $line -or $line.Line -notmatch "'--norestart'") { throw 'the winget --override in install.ps1 lacks --norestart' }
 
       # Without R the script still builds and installs better, and only skips
       # running R, so a missing ARM64 R build doesn't stop the job.
-      - uses: r-lib/actions/setup-r@v2
+      - id: setup-r
+        uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
         continue-on-error: true
         with:
           r-version: release
@@ -54,4 +72,22 @@ jobs:
           powershell -ExecutionPolicy Bypass -File install.ps1 -Yes
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (-not (Test-Path "$env:CARGO_HOME\bin\better.exe")) { throw 'better.exe was not installed into the new CARGO_HOME' }
-          if (-not [Environment]::GetEnvironmentVariable('R_HOME', 'User')) { throw 'R_HOME was not set from the registry' }
+          # Without R (setup-r failed, e.g. no ARM64 build) there is nothing to find.
+          if ('${{ steps.setup-r.outcome }}' -eq 'success' -and -not [Environment]::GetEnvironmentVariable('R_HOME', 'User')) { throw 'R_HOME was not set from the registry' }
+
+      - name: install.ps1 leaves R_HOME alone when startup.r_home is configured
+        if: ${{ matrix.fresh && steps.setup-r.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $env:Path = ($env:Path -split ';' | Where-Object { $_ -notmatch '\\R(\\|-)|\\\.cargo\\bin' }) -join ';'
+          Remove-Item Env:R_HOME -ErrorAction SilentlyContinue
+          [Environment]::SetEnvironmentVariable('R_HOME', $null, 'User')
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'cargo'
+          $env:RUSTUP_HOME = Join-Path $env:RUNNER_TEMP 'rustup'
+          $rhome = (Get-ItemProperty 'HKLM:\SOFTWARE\R-core\R', 'HKCU:\SOFTWARE\R-core\R' -ErrorAction SilentlyContinue).InstallPath | Select-Object -First 1
+          if (-not $rhome) { throw 'R is not in the registry' }
+          $env:BETTER_CONFIG = Join-Path $env:RUNNER_TEMP 'config.toml'
+          Set-Content $env:BETTER_CONFIG ("[startup]`nr_home = '" + $rhome + "'")
+          powershell -ExecutionPolicy Bypass -File install.ps1 -Yes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ([Environment]::GetEnvironmentVariable('R_HOME', 'User')) { throw 'R_HOME was set although startup.r_home is configured' }

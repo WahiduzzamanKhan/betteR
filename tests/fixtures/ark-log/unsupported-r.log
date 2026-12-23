@@ -1,0 +1,9 @@
+  2026-11-21T09:49:01.416332Z  INFO  Loaded connection information from frontend in /tmp/better-6269/kernel.json
+    at /github/home/.cargo/git/checkouts/ark/crates/amalthea/src/kernel.rs:358
+
+  2026-11-21T09:49:01.429974Z ERROR  Panic! In file '/github/home/.cargo/git/checkouts/ark/crates/ark/src/start.rs' at line 55: Unsupported R version 4.1.2. Ark requires R >= 4.2.0
+Backtrace:
+   0: <std::backtrace::Backtrace>::create
+   7: ark::start::start_kernel
+
+    at /github/home/.cargo/git/checkouts/ark/crates/ark/src/panic.rs:52

@@ -105,8 +105,6 @@ if ($r) {
 }
 
 $target = if ($arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
-$vsArch = if ($arch -eq 'arm64') { 'arm64' } else { 'amd64' }
-$hostArch = if ($osArch -eq 'arm64') { 'arm64' } else { 'amd64' }
 
 # --- Visual Studio C++ build tools -------------------------------------------
 $vcTools = if ($arch -eq 'arm64') { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
@@ -163,9 +161,16 @@ if (-not $vs) {
     if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
         throw 'winget is not available. Install the Visual Studio Build Tools with "Desktop development with C++" from https://visualstudio.microsoft.com/visual-cpp-build-tools/, then run install.ps1 again.'
     }
-    $override = (@('--passive', '--wait') + $components) -join ' '
-    Invoke-Native winget.exe @('install', '--id', 'Microsoft.VisualStudio.2022.BuildTools', '--exact', '--source', 'winget',
-        '--accept-package-agreements', '--accept-source-agreements', '--override', $override)
+    # --norestart: without it, --passive may restart the machine on its own.
+    $override = (@('--passive', '--wait', '--norestart') + $components) -join ' '
+    # Not Invoke-Native: when a restart is needed winget may exit non-zero
+    # although the tools installed. Find-VisualStudio below is the real check.
+    $ErrorActionPreference = 'Continue'
+    & winget.exe install --id Microsoft.VisualStudio.2022.BuildTools --exact --source winget `
+        --accept-package-agreements --accept-source-agreements --override $override
+    $wingetExit = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($wingetExit -ne 0) { Write-Warning "winget exited with code $wingetExit; checking whether the build tools were installed anyway." }
 } elseif ($missing.Count -gt 0 -or $needSdk) {
     # Adding the C++ workload also brings a Windows SDK.
     $workload = if ($vs.Product -eq 'Microsoft.VisualStudio.Product.BuildTools') { 'Microsoft.VisualStudio.Workload.VCTools' } else { 'Microsoft.VisualStudio.Workload.NativeDesktop' }
@@ -182,7 +187,11 @@ if (-not $vs) {
     if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) { throw "The Visual Studio Installer failed with exit code $($process.ExitCode)." }
 }
 $vs = Find-VisualStudio
-if (-not $vs -or -not (& $vs.Has $vcTools)) { throw "The C++ build tools for $arch are still missing. Add `"$vcTools`" in the Visual Studio Installer." }
+if (-not $vs -or -not (& $vs.Has $vcTools)) {
+    $why = if ($wingetExit) { " (winget exited with code $wingetExit)" } else { '' }
+    throw "The C++ build tools for $arch are still missing$why. Add `"$vcTools`" in the Visual Studio Installer."
+}
+if ($needSdk -and -not (Test-WindowsSdk)) { throw 'No Windows SDK was found after installing. Add a Windows 10 or 11 SDK in the Visual Studio Installer.' }
 Write-Host "Visual Studio at $($vs.Path)."
 
 # On ARM64, ring calls Clang directly, which only finds the Windows headers
@@ -192,7 +201,7 @@ if ($arch -eq 'arm64') {
     $clang = Find-Clang $vs.Path
     if (-not $clang) { throw "Clang not found. Add `"$clangComponent`" in the Visual Studio Installer, or install LLVM." }
     Import-Module (Join-Path $vs.Path 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
-    Enter-VsDevShell -VsInstallPath $vs.Path -SkipAutomaticLocation -DevCmdArguments "-arch=$vsArch -host_arch=$hostArch -no_logo" | Out-Null
+    Enter-VsDevShell -VsInstallPath $vs.Path -SkipAutomaticLocation -DevCmdArguments "-arch=arm64 -host_arch=arm64 -no_logo" | Out-Null
     $env:Path = (Split-Path $clang) + ';' + $env:Path
     Write-Host "Clang at $clang."
 }
@@ -209,7 +218,19 @@ if (-not (Get-Command rustup.exe -ErrorAction SilentlyContinue)) {
     if (-not (Confirm-Step 'Rust is not installed. Install it with rustup?')) { throw 'Rust is needed to build better.' }
     $init = Join-Path ([IO.Path]::GetTempPath()) 'rustup-init.exe'
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$target/rustup-init.exe" -OutFile $init -UseBasicParsing
+    $url = "https://static.rust-lang.org/rustup/dist/$target/rustup-init.exe"
+    Invoke-WebRequest $url -OutFile $init -UseBasicParsing
+    # static.rust-lang.org publishes the SHA-256 next to each rustup-init.exe.
+    # Via a file: .Content is a byte[] in Windows PowerShell 5.1 for this URL.
+    $sumFile = "$init.sha256"
+    Invoke-WebRequest "$url.sha256" -OutFile $sumFile -UseBasicParsing
+    $expected = ((Get-Content $sumFile -Raw).Trim() -split '\s+')[0]
+    Remove-Item $sumFile -ErrorAction SilentlyContinue
+    $actual = (Get-FileHash $init -Algorithm SHA256).Hash
+    if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or $actual -ne $expected) {
+        Remove-Item $init -ErrorAction SilentlyContinue
+        throw "The downloaded rustup-init.exe doesn't match the SHA-256 published at $url.sha256 (expected $expected, got $actual)."
+    }
     Invoke-Native $init @('-y', '--profile', 'minimal', '--default-toolchain', 'stable', '--default-host', $target)
     Remove-Item $init
     $env:Path = "$cargoBin;$env:Path"
@@ -226,6 +247,27 @@ $better = Join-Path $cargoBin 'better.exe'
 Write-Step 'Checking the installed better'
 Invoke-Native $better @('--version')
 
+# startup.r_home from config.toml, as better itself reads it. Environment
+# variables outrank it, so an R_HOME set below would override the user's choice.
+function Get-ConfiguredRHome($better) {
+    $ErrorActionPreference = 'Continue'
+    $lines = @(& $better --print-config 2>$null)
+    foreach ($line in $lines) {
+        if ($line -match '^startup\.r_home\s*=\s*(?:"((?:[^"\\]|\\.)*)"|''([^'']*)'')\s*#\s*(.*)$' -and $Matches[3].Trim() -eq 'file') {
+            if ($null -ne $Matches[1]) { return ($Matches[1] -replace '\\(.)', '$1') }
+            return $Matches[2]
+        }
+    }
+    return $null
+}
+
+if ($r -and $r.Source -eq 'registry') {
+    $configured = Get-ConfiguredRHome $better
+    if ($configured) {
+        Write-Host "better uses the R in startup.r_home from your config.toml ($configured), so R_HOME is left alone."
+        $r.Source = 'config'
+    }
+}
 if ($r -and $r.Source -eq 'registry') {
     Write-Host "better finds R through R_HOME or PATH, and neither points to $($r.Home)."
     if (Confirm-Step "Set R_HOME for your user to $($r.Home)?") {

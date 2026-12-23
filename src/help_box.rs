@@ -9,12 +9,12 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// A run of text in one style.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Span {
+pub struct StyledText {
     pub style: Style,
     pub text: String,
 }
 
-impl Span {
+impl StyledText {
     fn new(style: Style, text: impl Into<String>) -> Self {
         Self { style, text: text.into() }
     }
@@ -23,7 +23,7 @@ impl Span {
 /// Help laid out as paragraphs of styled text; an empty paragraph is a blank line.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Help {
-    pub paragraphs: Vec<Vec<Span>>,
+    pub paragraphs: Vec<Vec<StyledText>>,
     /// Whether it starts with the function's usage.
     pub has_usage: bool,
 }
@@ -35,7 +35,7 @@ impl Help {
 
     /// Code (a usage, a signature) as its own paragraphs, ahead of the rest.
     pub fn with_usage(mut self, usage: &[String]) -> Self {
-        let mut paragraphs: Vec<Vec<Span>> = usage.iter().map(|u| vec![Span::new(code(), u.clone())]).collect();
+        let mut paragraphs: Vec<Vec<StyledText>> = usage.iter().map(|u| vec![StyledText::new(code(), u.clone())]).collect();
         if !self.is_empty() && !paragraphs.is_empty() {
             paragraphs.push(Vec::new());
         }
@@ -45,7 +45,7 @@ impl Help {
 
     /// One line of dimmed text, e.g. what kind of thing a suggestion is.
     pub fn note(text: &str) -> Self {
-        Self { paragraphs: vec![vec![Span::new(Style::new().dimmed(), text)]], has_usage: false }
+        Self { paragraphs: vec![vec![StyledText::new(Style::new().dimmed(), text)]], has_usage: false }
     }
 }
 
@@ -82,16 +82,16 @@ pub fn help_from_markdown(name: &str, markdown: &str) -> Help {
 
     let mut help = Help::default();
     if !title.is_empty() {
-        help.paragraphs.push(vec![Span::new(heading(), inline_plain(&title))]);
+        help.paragraphs.push(vec![StyledText::new(heading(), inline_plain(&title))]);
     }
     for paragraph in paragraphs(section("Description")) {
         help.paragraphs.push(Vec::new());
         help.paragraphs.push(inline(&paragraph));
     }
-    let arguments: Vec<Vec<Span>> = section("Arguments").iter().filter_map(|row| argument(row)).collect();
+    let arguments: Vec<Vec<StyledText>> = section("Arguments").iter().filter_map(|row| argument(row)).collect();
     if !arguments.is_empty() {
         help.paragraphs.push(Vec::new());
-        help.paragraphs.push(vec![Span::new(heading(), "Arguments")]);
+        help.paragraphs.push(vec![StyledText::new(heading(), "Arguments")]);
         help.paragraphs.extend(arguments);
     }
     help.with_usage(&usage_of(name, section("Usage")))
@@ -142,35 +142,31 @@ fn paragraphs(lines: &[&str]) -> Vec<String> {
 }
 
 /// A row of the Arguments table, `| `x` | An R object. |`: `x — An R object.`, name in bold.
-fn argument(row: &str) -> Option<Vec<Span>> {
-    let cells: Vec<&str> = row.trim().strip_prefix('|')?.strip_suffix('|')?.split('|').map(str::trim).collect();
-    let [name, text] = cells.as_slice() else { return None };
-    let name = inline_plain(name);
+/// R's HTML doesn't escape `|`, so a description may hold some (`(1 | g)`):
+/// only the first cell is split off; the rest of the row is the description.
+fn argument(row: &str) -> Option<Vec<StyledText>> {
+    let row = row.trim().strip_prefix('|')?;
+    let (name, text) = row.split_once('|')?;
+    let text = text.trim_end();
+    let text = text.strip_suffix('|').unwrap_or(text).trim();
+    let name = inline_plain(name.trim());
     if name.is_empty() || name.chars().all(|c| c == '-') {
         return None;
     }
-    let mut spans = vec![Span::new(Style::new().bold(), name), Span::new(Style::new().dimmed(), " — ")];
+    let mut spans = vec![StyledText::new(Style::new().bold(), name), StyledText::new(Style::new().dimmed(), " — ")];
     spans.extend(inline(text));
     Some(spans)
 }
 
-/// Inline Markdown as styled text: `code` in colour, **bold**, links as their text.
-fn inline(text: &str) -> Vec<Span> {
-    let text = links_as_text(text);
-    let mut spans: Vec<Span> = Vec::new();
+/// Inline Markdown as styled text. ark emits `code` and plain text, nothing else.
+fn inline(text: &str) -> Vec<StyledText> {
+    let mut spans: Vec<StyledText> = Vec::new();
     for (i, part) in text.split('`').enumerate() {
-        if i % 2 == 1 {
-            spans.push(Span::new(code(), unescape(part)));
-            continue;
-        }
-        for (j, piece) in part.split("**").enumerate() {
-            let style = if j % 2 == 1 { Style::new().bold() } else { Style::new() };
-            if !piece.is_empty() {
-                spans.push(Span::new(style, unescape(piece)));
-            }
+        let style = if i % 2 == 1 { code() } else { Style::new() };
+        if !part.is_empty() {
+            spans.push(StyledText::new(style, part));
         }
     }
-    spans.retain(|s| !s.text.is_empty());
     spans
 }
 
@@ -178,35 +174,11 @@ fn inline_plain(text: &str) -> String {
     inline(text).into_iter().map(|s| s.text).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn unescape(text: &str) -> String {
-    text.replace("\\_", "_").replace("\\*", "*")
-}
-
-fn links_as_text(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        match rest[open..].find("](").and_then(|m| rest[open + m..].find(')').map(|c| (m, open + m + c))) {
-            Some((mid, close)) => {
-                out.push_str(&rest[..open]);
-                out.push_str(&rest[open + 1..open + mid]);
-                rest = &rest[close + 1..];
-            },
-            None => {
-                out.push_str(&rest[..=open]);
-                rest = &rest[open + 1..];
-            },
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Word-wraps help into lines at most `width` columns wide. Words longer than
 /// a line are broken; blank lines at the ends and doubled ones are dropped.
-pub fn wrap(help: &Help, width: usize) -> Vec<Vec<Span>> {
+pub fn wrap(help: &Help, width: usize) -> Vec<Vec<StyledText>> {
     let width = width.max(1);
-    let mut lines: Vec<Vec<Span>> = Vec::new();
+    let mut lines: Vec<Vec<StyledText>> = Vec::new();
     for paragraph in &help.paragraphs {
         if paragraph.is_empty() {
             if lines.last().is_some_and(|l| !l.is_empty()) {
@@ -214,7 +186,7 @@ pub fn wrap(help: &Help, width: usize) -> Vec<Vec<Span>> {
             }
             continue;
         }
-        let mut line: Vec<Span> = Vec::new();
+        let mut line: Vec<StyledText> = Vec::new();
         let mut used = 0;
         // Whitespace between spans counts, so words are taken with what precedes them.
         let mut gap = false;
@@ -258,29 +230,29 @@ pub fn wrap(help: &Help, width: usize) -> Vec<Vec<Span>> {
 }
 
 /// Appends text to a line, merging it into the last span if the style matches.
-fn push(line: &mut Vec<Span>, style: Style, text: &str) {
+fn push(line: &mut Vec<StyledText>, style: Style, text: &str) {
     if text.is_empty() {
         return;
     }
     match line.last_mut() {
         Some(last) if last.style == style => last.text.push_str(text),
-        _ => line.push(Span::new(style, text)),
+        _ => line.push(StyledText::new(style, text)),
     }
 }
 
-fn line_width(line: &[Span]) -> usize {
+fn line_width(line: &[StyledText]) -> usize {
     line.iter().map(|s| s.text.width()).sum()
 }
 
 /// The box's rows: a border round `lines` (each padded to the widest), cut to
 /// `max_rows` with "…" when the help doesn't fit.
-pub fn render_box(lines: &[Vec<Span>], max_rows: usize, color: bool) -> Vec<String> {
+pub fn render_box(lines: &[Vec<StyledText>], max_rows: usize, color: bool) -> Vec<String> {
     if lines.is_empty() || max_rows < 3 {
         return Vec::new();
     }
     let inner = lines.iter().map(|l| line_width(l)).max().unwrap_or(0).max(1);
     let fits = max_rows - 2;
-    let mut shown: Vec<Vec<Span>> = lines.iter().take(fits).cloned().collect();
+    let mut shown: Vec<Vec<StyledText>> = lines.iter().take(fits).cloned().collect();
     if lines.len() > fits {
         let last = shown.last_mut().expect("at least one row");
         // Make room for the ellipsis at the end of the last line shown.
@@ -383,7 +355,7 @@ pub fn beside(list: &str, help: &[String], side: Side) -> String {
             Side::Left => {
                 // The box takes the place of the list's indentation.
                 let skip = help.first().map_or(0, |h| visible_width(h)) + 1;
-                let rest = if row.len() >= skip && row[..skip].chars().all(|c| c == ' ') { &row[skip..] } else { row.as_str() };
+                let rest = if row.get(..skip).is_some_and(|p| p.bytes().all(|b| b == b' ')) { &row[skip..] } else { row.as_str() };
                 let pad = if help_row.is_empty() { " ".repeat(skip) } else { format!("{help_row} ") };
                 format!("{pad}{rest}")
             },
@@ -396,9 +368,9 @@ pub fn beside(list: &str, help: &[String], side: Side) -> String {
 mod tests {
     use super::*;
 
-    pub const MEAN_HELP: &str = "_mean {base}_\n\n## Arithmetic Mean\n\n------\n### Description\n\n\nGeneric function for the (trimmed) arithmetic\nmean.\n\n### Usage\n\n``` r\nmean(x, ...)\n\n## Default S3 method:\nmean(x, trim = 0, na.rm = FALSE, ...)\n```\n\n### Arguments\n\n|     |     |\n| --- | --- |\n| `x` | An **R** object. See [mean](../mean.html). |\n| `trim` | the fraction (0 to 0.5) of observations to be trimmed. |\n";
+    pub const MEAN_HELP: &str = "_mean {base}_\n\n## Arithmetic Mean\n\n------\n### Description\n\n\nGeneric function for the (trimmed) arithmetic\nmean.\n\n### Usage\n\n``` r\nmean(x, ...)\n\n## Default S3 method:\nmean(x, trim = 0, na.rm = FALSE, ...)\n```\n\n### Arguments\n\n|     |     |\n| --- | --- |\n| `x` | An R object. See `mean`. |\n| `trim` | the fraction (0 to 0.5) of observations to be trimmed. |\n";
 
-    fn text(lines: &[Vec<Span>]) -> Vec<String> {
+    fn text(lines: &[Vec<StyledText>]) -> Vec<String> {
         lines.iter().map(|l| l.iter().map(|s| s.text.as_str()).collect()).collect()
     }
 
@@ -426,7 +398,24 @@ mod tests {
         assert_eq!(help.paragraphs[3][0].style, heading());
         let x = help.paragraphs.iter().find(|p| p.first().is_some_and(|s| s.text == "x")).unwrap();
         assert_eq!(x[0].style, Style::new().bold());
-        assert!(x.iter().any(|s| s.text == "R" && s.style == Style::new().bold()));
+        assert!(x.iter().any(|s| s.text == "mean" && s.style == code()));
+    }
+
+    #[test]
+    fn a_pipe_in_an_argument_description_keeps_the_argument() {
+        let md = "## Fit\n### Arguments\n|     |     |\n| --- | --- |\n| `formula` | a formula, e.g. `y ~ x + (1 | g)`; see [[1]](x) and a ** b. |\n";
+        assert_eq!(
+            text(&wrap(&help_from_markdown("fit", md), 80)),
+            vec!["Fit", "", "Arguments", "formula — a formula, e.g. y ~ x + (1 | g); see [[1]](x) and a ** b."]
+        );
+    }
+
+    #[test]
+    fn beside_on_the_left_survives_wide_rows() {
+        // The row's columns aren't its bytes: slicing at 3 would split "名".
+        let help = vec!["╭─╮".to_string()];
+        assert_eq!(beside("名前", &help, Side::Left), "╭─╮ 名前");
+        assert_eq!(beside("    ab", &help, Side::Left), "╭─╮ ab");
     }
 
     #[test]
@@ -441,15 +430,15 @@ mod tests {
     fn wraps_words_keeping_styles_and_breaking_long_ones() {
         let help = Help {
             paragraphs: vec![vec![
-                Span::new(Style::new(), "the value of "),
-                Span::new(code(), "na.rm"),
-                Span::new(Style::new(), " decides"),
+                StyledText::new(Style::new(), "the value of "),
+                StyledText::new(code(), "na.rm"),
+                StyledText::new(Style::new(), " decides"),
             ]],
             has_usage: false,
         };
         let lines = wrap(&help, 14);
         assert_eq!(text(&lines), vec!["the value of", "na.rm decides"]);
-        assert_eq!(lines[1][0], Span::new(code(), "na.rm"));
+        assert_eq!(lines[1][0], StyledText::new(code(), "na.rm"));
         assert_eq!(text(&wrap(&Help::note("abcdefghij"), 4)), vec!["abcd", "efgh", "ij"]);
     }
 

@@ -1,0 +1,5 @@
+  2026-11-27T10:00:00.000001Z  INFO  starting
+  2026-11-27T10:00:00.000002Z  INFO  The R output was: Error in f(): the word ERROR  is only text here
+    seen ERROR  in a continuation line
+  2026-11-27T10:00:00.000003Z  WARN  No ERROR  yet
+  2026-11-27T10:00:00.000004Z  INFO  bye

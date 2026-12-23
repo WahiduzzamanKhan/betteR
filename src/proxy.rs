@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::jupyter::{ConnectionInfo, KernelClient};
+use crate::jupyter::{comm_target, Channel, ConnectionInfo, KernelClient};
 
 pub fn run(info: &ConnectionInfo) -> Result<()> {
     let client = KernelClient::connect(info)?;
-    client.wait_ready(Duration::from_secs(120), || None, |_| {})?;
-    let (_, port) = client.start_server_comm("lsp", Duration::from_secs(30), |_| {})?;
+    // Longer than the REPL's 60 s and 15 s: the proxy starts while the kernel is still booting.
+    client.wait_ready(Some(Duration::from_secs(120)), || None, |_| {})?;
+    let (comm_id, port) = client.start_server_comm(comm_target::LSP, Duration::from_secs(30), || None, |_| {})?;
     let tcp = TcpStream::connect(("127.0.0.1", port)).context("connecting to ark LSP")?;
 
     let mut to_server = tcp.try_clone()?;
@@ -27,15 +28,22 @@ pub fn run(info: &ConnectionInfo) -> Result<()> {
     let mut from_server = tcp;
     let mut stdout = std::io::stdout().lock();
     let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = from_server.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let copied: Result<()> = (|| {
+        loop {
+            let n = from_server.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            stdout.write_all(&buf[..n])?;
+            stdout.flush()?;
         }
-        stdout.write_all(&buf[..n])?;
-        stdout.flush()?;
-    }
-    // Keep the Jupyter connection (and its heartbeat) alive until the bridge ends.
+    })();
+    // Close our lsp comm: ark runs a server thread per comm, and the language
+    // client restarts this bridge often.
+    let _ = client.send(Channel::Shell, "comm_close", serde_json::json!({ "comm_id": comm_id, "data": {} }));
+    // The client has to live until the `comm_close` above is sent; dropping
+    // it closes the Jupyter sockets. (Its heartbeat thread keeps pinging
+    // until the process exits, which it does next.)
     drop(client);
-    Ok(())
+    copied
 }

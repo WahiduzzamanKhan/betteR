@@ -1,0 +1,5 @@
+  2026-11-20T08:00:00.000001Z ERROR  Panic! In file '/x/crates/ark/src/start.rs' at line 55: Unsupported R version 4.1.2. Ark requires R >= 4.2.0
+Backtrace:
+
+  2026-11-27T10:00:00.000001Z ERROR  Panic! In file '/x/crates/ark/src/start.rs' at line 46: Can't set up `R_HOME`
+Backtrace:

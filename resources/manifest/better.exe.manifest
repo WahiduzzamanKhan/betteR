@@ -4,7 +4,7 @@
    <assemblyIdentity version="1.0.0.0" name="better" type="win32"/>
 
    <!-- Copied from ark (https://github.com/posit-dev/ark, MIT licence, Copyright (C) Posit Software, PBC),
-        crates/ark/resources/manifest/ark.exe.manifest at commit 042c3695d124e0d452e6fdcdd213ea87a5b179ad,
+        crates/ark/resources/manifest/ark.exe.manifest at commit ab6aa9adff6965dc789db3a9fd3277ad396711cb,
         with the name and description changed from ark to better. -->
    <description>better</description>
 

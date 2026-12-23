@@ -1,0 +1,2 @@
+  2026-11-21T09:49:09.496557Z ERROR  Panic! In file '/x/crates/ark/src/start.rs' at line 46: Can't set up `R_HOME`: Can't find R or `R_HOME`: No such file or directory (os error 2)
+Backtrace:
