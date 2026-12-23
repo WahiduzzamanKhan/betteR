@@ -552,9 +552,6 @@ impl Repl {
                 eprintln!("{}", Color::Yellow.paint(format!("debugger unavailable: {err:#}")));
             }
         }
-        if let Some(ui) = &self.ui_comm {
-            self.plots.set_ui_comm(ui);
-        }
         if self.image_protocol.is_some() && self.interactive() {
             self.plots.size_plots_to_terminal();
         }
@@ -793,6 +790,9 @@ impl Repl {
         let client = client.lock().unwrap();
         let comm_id = client.open_comm(comm_target::UI, json!({ "console_width": self.width }))?;
         self.ui_comm = Some(comm_id.clone());
+        // Before the first `prompt_state` arrives, so the relay passes it on
+        // to the IDE too (it may already be at `Browse[1]>`).
+        self.plots.set_ui_comm(&comm_id);
         loop {
             if let Some(err) = self.startup_abort(&client) {
                 return Err(err);
