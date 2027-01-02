@@ -583,6 +583,12 @@ def completion():
     check("signature shown under the input", "print_me_please(a, b = 2)" in out, out)
     check("current argument highlighted", "\x1b[1mb = 2" in t.raw, t.raw[-300:])
     t.clear_line()
+    # Brackets and commas in a special operator's name are not code.
+    t.raw = ""
+    t.send("print_me_please(x %(,% y, ")
+    t.idle(1.5)
+    check("signature ignores punctuation in a %op%", "\x1b[1mb = 2" in t.raw, t.raw[-300:])
+    t.clear_line()
 
     # Completion, signatures and help are asked again after code runs: a lookup
     # made before a command mustn't hide what the command defined. Typing the
