@@ -176,6 +176,11 @@ pub struct Repl {
     prompt: RPrompt,
     origin: Origin,
     ui_comm: Option<String>,
+    /// Raised by the Ctrl-C handler. It belongs to the code being run until
+    /// `execute_all` returns, which takes it; never cleared in between, or a
+    /// Ctrl-C between two expressions would be lost. What is raised at the
+    /// prompt is stale by the time the next command is submitted, so
+    /// `run_loop` clears it there.
     interrupted: Arc<AtomicBool>,
     /// Where output goes, and what is on the terminal.
     screen: Screen,
@@ -461,33 +466,7 @@ impl Repl {
             Some((port, token)) => Some(Ide::connect(port, &token, wake.clone())?),
             None => None,
         };
-        let plots = Arc::new(CommRelay::new(ide.clone()));
-        let mut repl = Self {
-            client: Arc::new(Mutex::new(client)),
-            editors: None,
-            prompt: RPrompt {
-                input: "> ".into(),
-                continuation: "+ ".into(),
-            },
-            origin,
-            ui_comm: None,
-            interrupted,
-            screen: Screen::new(mode),
-            width: terminal_width(),
-            ide,
-            dap_comm: None,
-            lsp_comm: None,
-            wake,
-            idle_inbox: Arc::new(Mutex::new(VecDeque::new())),
-            queue: VecDeque::new(),
-            generation: Generation::default(),
-            echo_highlighter: RHighlighter::new(),
-            running_typed_input: false,
-            plots,
-            // Escapes drawn into a file or pipe would corrupt it.
-            image_protocol: if std::io::stdout().is_terminal() { detect_image_protocol(settings.inline_plots()) } else { None },
-            settings,
-        };
+        let mut repl = Self::new(client, origin, mode, settings, interrupted, ide, wake);
         let (info, backend) = match repl.connect_session() {
             Ok(started) => started,
             Err(err) => {
@@ -541,6 +520,45 @@ impl Repl {
             repl.spawn_idle_pump();
         }
         Ok(repl)
+    }
+
+    /// The console's state before its session is connected (`connect_session`).
+    fn new(
+        client: KernelClient,
+        origin: Origin,
+        mode: Mode,
+        settings: Config,
+        interrupted: Arc<AtomicBool>,
+        ide: Option<Arc<Ide>>,
+        wake: Arc<AtomicBool>,
+    ) -> Self {
+        let plots = Arc::new(CommRelay::new(ide.clone()));
+        Self {
+            client: Arc::new(Mutex::new(client)),
+            editors: None,
+            prompt: RPrompt {
+                input: "> ".into(),
+                continuation: "+ ".into(),
+            },
+            origin,
+            ui_comm: None,
+            interrupted,
+            screen: Screen::new(mode),
+            width: terminal_width(),
+            ide,
+            dap_comm: None,
+            lsp_comm: None,
+            wake,
+            idle_inbox: Arc::new(Mutex::new(VecDeque::new())),
+            queue: VecDeque::new(),
+            generation: Generation::default(),
+            echo_highlighter: RHighlighter::new(),
+            running_typed_input: false,
+            plots,
+            // Escapes drawn into a file or pipe would corrupt it.
+            image_protocol: if std::io::stdout().is_terminal() { detect_image_protocol(settings.inline_plots()) } else { None },
+            settings,
+        }
     }
 
     /// Waits for the session to be ready, then opens the comms the console
@@ -946,6 +964,8 @@ impl Repl {
     }
 
     fn run_loop(&mut self) -> Result<()> {
+        // Too late to give up starting, and not meant for the first command.
+        self.interrupted.store(false, Ordering::SeqCst);
         loop {
             self.pump()?;
             if let Some(job) = self.queue.pop_front() {
@@ -974,6 +994,9 @@ impl Repl {
                 bail!("the interactive console has no line editor");
             };
             let signal = editor.read_line(&prompt)?;
+            // At the prompt Ctrl-C is a key, and a signal (`kill -INT`) had
+            // nothing to interrupt: it mustn't cancel the command that follows.
+            self.interrupted.store(false, Ordering::SeqCst);
             // Only a yield leaves the prompt drawn; after Enter, Ctrl-C or
             // Ctrl-D, output goes below it and mustn't erase it.
             self.screen.drawn_prompt = matches!(signal, Signal::ExternalBreak(_)).then(|| DrawnPrompt {
@@ -1176,11 +1199,12 @@ impl Repl {
     }
 
     /// Runs each top-level expression in turn. `echo` shows each one after the
-    /// prompt first, for code that wasn't typed here.
+    /// prompt first, for code that wasn't typed here. Ctrl-C at any time stops
+    /// it, also between two expressions or too late to interrupt the last one.
     fn execute_all(&mut self, code: &str, location: Option<&Value>, echo: bool) -> Result<Outcome> {
         let mut last = Outcome::Done { error: false, interrupted: false };
         for chunk in split_top_level(code) {
-            if self.screen.output_lost() {
+            if self.interrupted.load(Ordering::SeqCst) || self.screen.output_lost() {
                 break;
             }
             if echo {
@@ -1191,6 +1215,9 @@ impl Repl {
             if !matches!(last, Outcome::Done { error: false, interrupted: false }) {
                 break;
             }
+        }
+        if let Outcome::Done { interrupted, .. } = &mut last {
+            *interrupted |= self.interrupted.swap(false, Ordering::SeqCst);
         }
         Ok(last)
     }
@@ -1214,13 +1241,17 @@ impl Repl {
         // Whatever the idle pump gathered while this was typed happened first.
         self.handle_idle_inbox();
         let msg_id = client.send(Channel::Shell, "execute_request", request)?;
-        self.interrupted.store(false, Ordering::SeqCst);
         let (mut idle, mut reply) = (false, None::<Value>);
         let mut interrupted = false;
+        // Ark drops an interrupt that arrives while R waits for input, and one
+        // sent on the control channel can overtake the request on the shell
+        // channel. So one sent before R took the request is sent again then.
+        let (mut started, mut interrupt_again) = (false, false);
 
         while !(idle && reply.is_some()) {
             if self.interrupted.swap(false, Ordering::SeqCst) {
                 interrupted = true;
+                interrupt_again = !started;
                 client.send(Channel::Control, "interrupt_request", json!({}))?;
             }
             if self.kernel_gone_with(&client) {
@@ -1243,6 +1274,12 @@ impl Repl {
             match (channel, msg.msg_type()) {
                 (Channel::Iopub, "status") if ours => {
                     idle = msg.content["execution_state"] == "idle";
+                },
+                (Channel::Iopub, "execute_input") if ours => {
+                    started = true;
+                    if std::mem::take(&mut interrupt_again) {
+                        client.send(Channel::Control, "interrupt_request", json!({}))?;
+                    }
                 },
                 (Channel::Iopub, _) => self.handle_iopub(&msg),
                 (Channel::Stdin, "input_request") => interrupted |= self.handle_input_request(&client, &msg)?,
@@ -2006,11 +2043,16 @@ fn short_debug_location(message: &str, cwd: Option<&std::path::Path>, home: Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{locally_incomplete, password_key, password_rpc_reply, rows_above_cursor, Mode, PasswordKey, Screen};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    use super::{locally_incomplete, password_key, password_rpc_reply, rows_above_cursor, PasswordKey, Screen};
+    use super::{Config, KernelClient, Mode, Origin, Queued, Repl, INTERRUPTED_EXIT_CODE};
     use crossterm::event::{KeyCode, KeyModifiers};
     use nu_ansi_term::Color;
     use std::io::{Error, ErrorKind, Write};
-    use std::sync::{Arc, Mutex};
 
     /// A stream that records what it's given, or fails once `fail` is set, when
     /// written to or (as a buffered one does) only when flushed.
@@ -2425,5 +2467,111 @@ mod tests {
             assert!(warning.is_none());
             assert_eq!(mode(&path), 0o600);
         }
+    }
+
+    /// When a test's Ctrl-C arrives.
+    #[derive(Clone, Copy)]
+    enum CtrlC {
+        /// While the nth execute request (from 1) is being sent.
+        Sending(usize),
+        /// When the last message about the nth request has been received, so
+        /// nothing is running and the next one hasn't been sent.
+        After(usize),
+    }
+
+    /// A batch console on a fake kernel, and what that kernel is asked to do.
+    fn console(ctrl_c: Option<CtrlC>) -> (Repl, mpsc::Receiver<String>) {
+        let (info, log) = crate::jupyter::tests::executing_kernel();
+        let mut client = KernelClient::connect(&info).unwrap();
+        client.wait_ready(Some(Duration::from_secs(20)), || None, |_| {}).unwrap();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        if let Some(ctrl_c) = ctrl_c {
+            let flag = interrupted.clone();
+            let (sent, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            client.tap = Some(Box::new(move |msg_type, content| {
+                let now = match (msg_type, ctrl_c) {
+                    ("execute_request", CtrlC::Sending(n)) => sent.fetch_add(1, Ordering::SeqCst) + 1 == n,
+                    // A request is over after both, in either order.
+                    ("execute_reply", CtrlC::After(n)) => finished.fetch_add(1, Ordering::SeqCst) + 1 == 2 * n,
+                    ("status", CtrlC::After(n)) if content["execution_state"] == "idle" => {
+                        finished.fetch_add(1, Ordering::SeqCst) + 1 == 2 * n
+                    },
+                    _ => false,
+                };
+                if now {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+        let origin = Origin::Attached(PathBuf::new());
+        let repl = Repl::new(client, origin, Mode::Piped, Config::load(None, &[]), interrupted, None, Arc::default());
+        (repl, log)
+    }
+
+    fn queued(code: &str) -> Queued {
+        Queued { code: code.into(), location: None, remember: false }
+    }
+
+    #[test]
+    fn a_script_without_ctrl_c_runs_to_the_end() {
+        let (mut repl, log) = console(None);
+        assert_eq!(repl.run_script("one\ntwo\nthree").unwrap(), 0);
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn ctrl_c_before_the_first_expression_runs_none() {
+        let (mut repl, log) = console(None);
+        repl.interrupted.store(true, Ordering::SeqCst);
+        assert_eq!(repl.run_script("one\ntwo").unwrap(), INTERRUPTED_EXIT_CODE);
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), [""; 0]);
+    }
+
+    #[test]
+    fn ctrl_c_between_expressions_stops_the_script() {
+        let (mut repl, log) = console(Some(CtrlC::After(1)));
+        assert_eq!(repl.run_script("one\ntwo\nthree").unwrap(), INTERRUPTED_EXIT_CODE);
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), ["one"]);
+    }
+
+    #[test]
+    fn ctrl_c_after_the_last_expression_still_counts() {
+        let (mut repl, log) = console(Some(CtrlC::After(2)));
+        assert_eq!(repl.run_script("one\ntwo").unwrap(), INTERRUPTED_EXIT_CODE);
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), ["one", "two"]);
+    }
+
+    #[test]
+    fn ctrl_c_while_sending_interrupts_that_expression() {
+        let (mut repl, log) = console(Some(CtrlC::Sending(2)));
+        assert_eq!(repl.run_script("one\nbusy\nthree").unwrap(), INTERRUPTED_EXIT_CODE);
+        // The first interrupt overtakes the request and is lost on ark, so it
+        // is sent again once R runs the code.
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), ["one", "interrupt while idle", "busy", "interrupt"]);
+    }
+
+    #[test]
+    fn ctrl_c_just_after_a_queued_job_discards_the_rest() {
+        let (mut repl, log) = console(Some(CtrlC::After(1)));
+        repl.queue.extend(["one", "two", "three"].map(queued));
+        // Ends with an error once the queue is empty: there is no line editor.
+        assert!(repl.run_loop().is_err());
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), ["one"]);
+        assert!(!repl.interrupted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ctrl_c_meant_for_something_else_does_not_cancel_a_command() {
+        // Left from startup.
+        let (mut repl, log) = console(None);
+        repl.interrupted.store(true, Ordering::SeqCst);
+        repl.queue.push_back(queued("one"));
+        assert!(repl.run_loop().is_err());
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), ["one"]);
+        // Just after a command finished: it goes with that command.
+        let (mut repl, log) = console(Some(CtrlC::After(1)));
+        repl.execute_all("one", None, false).unwrap();
+        repl.execute_all("two", None, false).unwrap();
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), ["one", "two"]);
     }
 }
