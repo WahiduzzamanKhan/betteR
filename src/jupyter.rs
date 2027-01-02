@@ -191,7 +191,14 @@ pub struct KernelClient {
     key: Option<Vec<u8>>,
     session: String,
     alive: Arc<AtomicBool>,
+    /// Called with the type and content of each message once it is sent or
+    /// received, so a test can act at an exact point in between.
+    #[cfg(test)]
+    pub tap: Option<Tap>,
 }
+
+#[cfg(test)]
+pub type Tap = Box<dyn Fn(&str, &Value) + Send>;
 
 impl KernelClient {
     pub fn connect(info: &ConnectionInfo) -> Result<Self> {
@@ -225,6 +232,8 @@ impl KernelClient {
             key,
             session,
             alive,
+            #[cfg(test)]
+            tap: None,
         })
     }
 
@@ -271,17 +280,21 @@ impl KernelClient {
         let header = serde_json::to_vec(&header)?;
         let parent = serde_json::to_vec(&parent_header)?;
         let metadata = b"{}".to_vec();
-        let content = serde_json::to_vec(&content)?;
-        let signature = self.sign(&[&header, &parent, &metadata, &content]);
+        let body = serde_json::to_vec(&content)?;
+        let signature = self.sign(&[&header, &parent, &metadata, &body]);
         let frames: Vec<&[u8]> = vec![
             DELIMITER,
             signature.as_bytes(),
             &header,
             &parent,
             &metadata,
-            &content,
+            &body,
         ];
         self.socket(channel).send_multipart(frames, 0)?;
+        #[cfg(test)]
+        if let Some(tap) = &self.tap {
+            tap(msg_type, &content);
+        }
         Ok(msg_id)
     }
 
@@ -303,10 +316,15 @@ impl KernelClient {
         }
         let ready = items.iter().position(zmq::PollItem::is_readable);
         drop(items);
-        match ready {
-            Some(i) => Ok(recv_decoded(self.socket(channels[i]), self.key.as_deref())?.map(|msg| (channels[i], msg))),
-            None => Ok(None),
+        let Some(channel) = ready.map(|i| channels[i]) else {
+            return Ok(None);
+        };
+        let msg = recv_decoded(self.socket(channel), self.key.as_deref())?;
+        #[cfg(test)]
+        if let (Some(tap), Some(msg)) = (&self.tap, &msg) {
+            tap(msg.msg_type(), &msg.content);
         }
+        Ok(msg.map(|msg| (channel, msg)))
     }
 
     /// Sends a request and waits for the reply with matching parent on the same
@@ -484,7 +502,7 @@ fn spawn_heartbeat(ctx: zmq::Context, endpoint: String, alive: Arc<AtomicBool>) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const KEY: &[u8] = b"secret";
@@ -618,6 +636,78 @@ mod tests {
             }
         });
         info
+    }
+
+    /// A kernel that "runs" each execute request, and the log of what it did:
+    /// each request's code, and `interrupt`s. The code `busy` runs until it's
+    /// interrupted. Like ark, it drops an interrupt that arrives before the code
+    /// runs; here one always does (or none comes), the worst case for a client.
+    pub(crate) fn executing_kernel() -> (ConnectionInfo, std::sync::mpsc::Receiver<String>) {
+        // How long a client that sends no interrupt is waited for.
+        const NO_INTERRUPT: i64 = 2000;
+        let (ctx, shell, iopub, mut info) = fake_sockets();
+        let bind = |kind| {
+            let s = ctx.socket(kind).unwrap();
+            s.set_linger(0).unwrap();
+            s.bind("tcp://127.0.0.1:*").unwrap();
+            let port = s.get_last_endpoint().unwrap().unwrap().rsplit(':').next().unwrap().parse().unwrap();
+            (s, port)
+        };
+        let (control, control_port) = bind(zmq::ROUTER);
+        let (heartbeat, hb_port) = bind(zmq::REP);
+        (info.control_port, info.hb_port) = (control_port, hb_port);
+        std::thread::spawn(move || {
+            while let Ok(ping) = heartbeat.recv_bytes(0) {
+                if heartbeat.send(ping, 0).is_err() {
+                    return;
+                }
+            }
+        });
+        let (log, logged) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ctx = ctx;
+            let note = |what: &str| drop(log.send(what.to_string()));
+            let interrupted = || {
+                let came = control.poll(zmq::POLLIN, NO_INTERRUPT).unwrap() > 0;
+                if came {
+                    control.recv_multipart(0).unwrap();
+                }
+                came
+            };
+            while let Ok(frames) = shell.recv_multipart(0) {
+                let delim = frames.iter().position(|f| f == DELIMITER).unwrap();
+                let header: Value = serde_json::from_slice(&frames[delim + 2]).unwrap();
+                let request: Value = serde_json::from_slice(&frames[delim + 5]).unwrap();
+                let answer = |msg_type: &str, content: Value| {
+                    let mut answer = message(msg_type, content);
+                    answer[3] = frames[delim + 2].clone();
+                    answer
+                };
+                let publish = |msg_type: &str, content: Value| iopub.send_multipart(answer(msg_type, content), 0).unwrap();
+                publish("status", json!({ "execution_state": "busy" }));
+                let reply = match header["msg_type"].as_str() {
+                    Some("execute_request") => {
+                        let code = request["code"].as_str().unwrap();
+                        if code == "busy" && interrupted() {
+                            note("interrupt while idle");
+                        }
+                        note(code);
+                        publish("execute_input", json!({ "code": code }));
+                        if code == "busy" && interrupted() {
+                            note("interrupt");
+                        }
+                        publish("status", json!({ "execution_state": "idle" }));
+                        "execute_reply"
+                    },
+                    Some("kernel_info_request") => "kernel_info_reply",
+                    _ => continue,
+                };
+                let mut routed = vec![frames[0].clone()];
+                routed.extend(answer(reply, json!({ "status": "ok" })));
+                shell.send_multipart(routed, 0).unwrap();
+            }
+        });
+        (info, logged)
     }
 
     /// A kernel's shell (ROUTER) and IOPub (PUB) sockets, bound on loopback,

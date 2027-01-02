@@ -714,6 +714,12 @@ def plots_and_interrupt():
 
     ok, out = t.run("x")
     check("session survives interrupt", ok and "[1] 42" in out, out)
+    if not WINDOWS:
+        # At the prompt Ctrl-C is a key; a signal there has nothing to interrupt.
+        os.kill(t.p.pid, signal.SIGINT)
+        t.idle(0.5)
+        ok, out = t.run("x + 1")
+        check("a SIGINT at the prompt doesn't cancel the next command", ok and "[1] 43" in out, out)
     status = t.quit()
     check("Ctrl-D exits cleanly", status == 0, status)
 
@@ -885,6 +891,12 @@ def hosted_ide():
                 out = ANSI.sub("", t.raw)
                 check("Ctrl-C during an IDE job discards the queued commands",
                       ok and "discarded" in out and "queued-one" not in out.replace('cat("queued-one', "") and "queued-two" not in out.replace('cat("queued-two', ""), out[-400:])
+                os.kill(t.p.pid, signal.SIGINT)
+                t.idle(0.5)
+                t.raw = ""
+                ide.sendall((json.dumps({"type": "execute", "code": 'cat("after", "SIGINT\\n")'}) + "\n").encode())
+                check("hosted: a SIGINT at the prompt doesn't cancel the next IDE command",
+                      t.expect(r"after SIGINT\r?\n", READY, TOP), ANSI.sub("", t.raw)[-300:])
             t.quit()
             if ide:
                 ide.close()
@@ -1052,6 +1064,25 @@ def piped_sigint():
             out, err = p.communicate()
         check("a piped script interrupted with Ctrl-C exits 130",
               "started" in started and p.returncode == 130 and "not interrupted" not in out, (p.returncode, out, err))
+
+        # Many short expressions, so that Ctrl-C can land between two of them (#104).
+        ends = []
+        for i in range(5):
+            p = subprocess.Popen([BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=isolated_env())
+            p.stdin.write('cat("started\\n")\n' + "invisible(0)\n" * 3000 + 'cat("not interrupted\\n")\n')
+            p.stdin.close()
+            p.stdout.readline()
+            time.sleep(0.1 + i * 0.013)
+            p.send_signal(signal.SIGINT)
+            try:
+                out, err = p.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out, err = p.communicate()
+            ends.append((p.returncode, out, err[-300:]))
+        check("Ctrl-C among many short expressions stops the script, exit 130",
+              all(code == 130 and "not interrupted" not in out for code, out, _ in ends), ends)
 
 
 def interactive_exit_status():
