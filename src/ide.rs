@@ -39,8 +39,9 @@
 //! `help_topic_reply`, `comm_rpc_reply`), with an `error` when it couldn't be
 //! sent to ark; `plot_settings` and the closes have none and are best effort.
 //! A relay request may carry `timeout_ms`, what was left of the IDE's timeout
-//! when it was sent: one still unsent to ark by then (R was busy) is dropped
-//! unrun and answered with an `error`, since the IDE reports it as failed.
+//! when it was sent, counted by the console from when it receives the request:
+//! one still unsent to ark by then (R was busy) is dropped unrun and answered
+//! with an `error`, since the IDE reports it as failed.
 //! An older console ignores the field, so the IDE can't count on it.
 
 use std::collections::{HashMap, VecDeque};
@@ -49,7 +50,7 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -67,8 +68,9 @@ pub struct Ide {
     pending: Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>,
     inbox: Mutex<VecDeque<Value>>,
     /// Plot requests are served by the background IOPub thread without
-    /// interrupting line editing, so they're kept apart from `inbox`.
-    plot_requests: Mutex<VecDeque<Value>>,
+    /// interrupting line editing, so they're kept apart from `inbox`. Each
+    /// with when it arrived, which its `timeout_ms` counts from.
+    plot_requests: Mutex<VecDeque<(Instant, Value)>>,
     next_id: AtomicU64,
     /// The IDE closed the connection: requests fail at once instead of
     /// waiting for a reply that can't come.
@@ -117,7 +119,7 @@ impl Ide {
                         });
                     }
                 } else if msg["type"].as_str().is_some_and(|t| RELAY_REQUESTS.contains(&t)) {
-                    ide.plot_requests.lock().unwrap().push_back(msg);
+                    ide.plot_requests.lock().unwrap().push_back((Instant::now(), msg));
                 } else {
                     ide.inbox.lock().unwrap().push_back(msg);
                     wake.store(true, Ordering::SeqCst);
@@ -147,7 +149,8 @@ impl Ide {
         self.inbox.lock().unwrap().drain(..).collect()
     }
 
-    pub fn take_plot_requests(&self) -> Vec<Value> {
+    /// The queued relay requests, each with when it was received.
+    pub fn take_plot_requests(&self) -> Vec<(Instant, Value)> {
         self.plot_requests.lock().unwrap().drain(..).collect()
     }
 
@@ -254,7 +257,7 @@ pub(crate) mod tests {
         }
         let (mut relayed, mut events) = (Vec::new(), Vec::new());
         for _ in 0..500 {
-            relayed.extend(ide.take_plot_requests());
+            relayed.extend(ide.take_plot_requests().into_iter().map(|(_, msg)| msg));
             events.extend(ide.take_events());
             if relayed.len() + events.len() == sent.len() {
                 break;
