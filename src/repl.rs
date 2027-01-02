@@ -1771,12 +1771,34 @@ fn terminal_width() -> u16 {
 /// Opens the history file, or, if it can't be read or written (invalid UTF-8,
 /// no permission), an in-memory history for the session and a warning.
 fn open_history(size: usize, path: PathBuf) -> (FileBackedHistory, Option<String>) {
-    match FileBackedHistory::with_file(size, path.clone()) {
+    #[cfg(unix)]
+    let created = create_history_file(&path).map_err(|e| e.to_string());
+    #[cfg(not(unix))]
+    let created: Result<(), String> = Ok(());
+    let opened = created.and_then(|()| FileBackedHistory::with_file(size, path.clone()).map_err(|e| e.to_string()));
+    match opened {
         Ok(history) => (history, None),
         Err(e) => (
             FileBackedHistory::new(size).expect("an in-memory history"),
             Some(format!("history file {} can't be used ({e}); history won't be saved this session", path.display())),
         ),
+    }
+}
+
+/// Creates a missing history file readable only by its owner. Reedline would
+/// create it with the default mode (0644 under a umask of 022), so it's made
+/// here first with the mode set at creation. An existing file is left alone,
+/// as are its mode and contents. Missing parent directories are created as
+/// reedline would create them. If the path already exists (a dangling symlink
+/// included), it isn't replaced, and reedline opens it as before.
+#[cfg(unix)]
+fn create_history_file(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match crate::kernel::create_private(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        created => created.map(drop),
     }
 }
 
@@ -2180,5 +2202,66 @@ mod tests {
         assert!(is_browser_prompt("Browse[12]> "));
         assert!(!is_browser_prompt("> "));
         assert!(!is_browser_prompt("Browse[]> "));
+    }
+
+    #[cfg(unix)]
+    mod history_file {
+        use super::super::open_history;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+
+        /// Names the history file for the child process that `new_file_under_umask_022` starts.
+        const CHILD_PATH: &str = "BETTER_TEST_HISTORY_CHILD";
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn new_file_under_umask_022_is_owner_only() {
+            // The umask is process-wide, so sh sets it for a child test process
+            // instead of this threaded one.
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history.txt");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(r#"umask 022; exec "$0" --exact repl::tests::history_file::child --nocapture"#)
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD_PATH, &path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(mode(&path), 0o600);
+        }
+
+        /// Does the work for `new_file_under_umask_022`. Does nothing when run
+        /// by itself.
+        #[test]
+        fn child() {
+            let Some(path) = std::env::var_os(CHILD_PATH) else { return };
+            let (_, warning) = open_history(10, PathBuf::from(path));
+            assert!(warning.is_none());
+        }
+
+        #[test]
+        fn existing_file_keeps_mode_and_contents() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history.txt");
+            std::fs::write(&path, "ls\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let (_, warning) = open_history(10, path.clone());
+            assert!(warning.is_none());
+            assert_eq!(mode(&path), 0o644);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "ls\n");
+        }
+
+        #[test]
+        fn missing_parent_directories_are_created() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data").join("better").join("history.txt");
+            let (_, warning) = open_history(10, path.clone());
+            assert!(warning.is_none());
+            assert_eq!(mode(&path), 0o600);
+        }
     }
 }
