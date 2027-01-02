@@ -1,6 +1,7 @@
-//! A small lexer for R code at the prompt: which strings, comments and
-//! brackets are still open at the end of a piece of text. Completion and the
-//! signature line both build on it, so they agree on what R code looks like.
+//! A small lexer for R code at the prompt: which strings, comments, special
+//! operators and brackets are still open at the end of a piece of text.
+//! Completion and the signature line both build on it, so they agree on what R
+//! code looks like.
 
 /// Whether `c` can be part of an R name (`is.na`, `my_var`, `x2`).
 pub fn is_ident(c: char) -> bool {
@@ -68,6 +69,9 @@ pub struct Scan {
     pub quote: Option<Quote>,
     /// The text ends in a `#` comment.
     pub comment: bool,
+    /// The text ends inside a special operator (`%in%`) that has no closing
+    /// `%` yet.
+    pub operator: bool,
 }
 
 /// Scans `text`. A closing bracket closes the innermost open bracket only if
@@ -81,6 +85,13 @@ pub fn scan(text: &str) -> Scan {
     while let Some((i, c)) = chars.next() {
         if state.comment {
             state.comment = c != '\n';
+            continue;
+        }
+        if state.operator {
+            // Anything else up to the closing `%` is part of the name: no
+            // quotes, escapes, comments or brackets. R allows no newline
+            // there, so one ends an unfinished operator.
+            state.operator = !matches!(c, '%' | '\n');
             continue;
         }
         match &state.quote {
@@ -111,6 +122,7 @@ pub fn scan(text: &str) -> Scan {
             },
             '`' => state.quote = Some(Quote::Plain(c)),
             '#' => state.comment = true,
+            '%' => state.operator = true,
             '(' | '[' | '{' => state.brackets.push(Bracket { open: c, at: i, commas: 0, arg_start: i + 1 }),
             ')' | ']' | '}' => {
                 if state.brackets.last().is_some_and(|b| b.close() == c) {
@@ -189,5 +201,42 @@ mod tests {
         let s = scan("f(a, g(b, c), ");
         assert_eq!(s.brackets.len(), 1);
         assert_eq!((s.brackets[0].commas, s.brackets[0].arg_start), (2, 13));
+    }
+
+    #[test]
+    fn punctuation_in_a_special_operator_is_part_of_it() {
+        let s = scan("f(x %,% y, z");
+        assert_eq!((s.brackets[0].commas, s.brackets[0].arg_start), (1, 10));
+        assert_eq!(open("f(x %(% y)"), "");
+        for op in ["%%", "%in%", "%>%", "%)%", "%[[%", "%{}%", "%\"%", "%'%", "%#%", "%`%", "%\\%", "%a b,%", "%é(%"] {
+            // `\` escapes nothing here, and a second operator reads the same.
+            let text = format!("f(x {op} y {op} z, ");
+            let s = scan(&text);
+            assert_eq!((&s.quote, s.comment, s.operator, open(&text)), (&None, false, false, "(".into()), "{op}");
+            assert_eq!(s.brackets[0].commas, 1, "{op}");
+        }
+        assert_eq!(open("f(a%%(b"), "((");
+        assert_eq!(scan("x %in%r\"(a)").quote, Some(Quote::Raw { close: ")\"".into() }));
+    }
+
+    #[test]
+    fn percent_in_strings_comments_and_names_is_not_an_operator() {
+        for text in ["f(\"%\", ", "f('%', ", "f(r\"(%)\", ", "f(`a%b`, ", "f(x, # 5%\n"] {
+            let s = scan(text);
+            assert_eq!((s.operator, s.brackets[0].commas), (false, 1), "{text}");
+        }
+        assert!(!scan("x # %").operator);
+        assert_eq!(scan("\"%").quote, Some(Quote::Plain('"')));
+    }
+
+    #[test]
+    fn an_unfinished_operator_ends_with_its_line() {
+        for text in ["f(x %", "f(x %in", "f(x %(", "f(x %\"", "f(x %#"] {
+            let s = scan(text);
+            assert_eq!((s.operator, &s.quote, s.comment, open(text)), (true, &None, false, "(".into()), "{text}");
+        }
+        let s = scan("f(x %\"(\ng(y, ");
+        assert_eq!((s.operator, s.quote, s.brackets.len()), (false, None, 2));
+        assert_eq!(s.brackets[1].commas, 1);
     }
 }

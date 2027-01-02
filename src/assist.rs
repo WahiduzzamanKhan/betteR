@@ -49,6 +49,9 @@ pub struct CodeContext {
     /// What would end the string the cursor is in (its quote, or for a raw
     /// string `)"` and the like), if any.
     pub string_close: Option<String>,
+    /// Inside a special operator's name (after its opening `%`), where
+    /// completions would be noise too.
+    pub in_operator: bool,
     /// The innermost function call whose parentheses enclose the cursor.
     pub call: Option<Call>,
 }
@@ -63,7 +66,7 @@ pub struct Call {
     pub arg_name: Option<String>,
 }
 
-/// Scans R code up to `pos`: strings, comments and bracket nesting.
+/// Scans R code up to `pos`: strings, comments, operators and bracket nesting.
 pub fn code_context(text: &str, pos: usize) -> CodeContext {
     let scan = rscan::scan(&text[..pos]);
     // Backticks quote names, not text: completing inside them is fine.
@@ -93,10 +96,11 @@ pub fn code_context(text: &str, pos: usize) -> CodeContext {
         _ => None,
     };
     let string_close = scan.quote.filter(Quote::is_string).map(|q| q.close());
-    CodeContext { in_string_or_comment, string_close, call }
+    CodeContext { in_string_or_comment, string_close, in_operator: scan.operator, call }
 }
 
-/// `text` with whatever it leaves open (a string, brackets) closed at the end.
+/// `text` with whatever it leaves open (a string, an operator, brackets)
+/// closed at the end.
 pub fn close_brackets(text: &str) -> String {
     let scan = rscan::scan(text);
     let mut out = text.to_string();
@@ -105,6 +109,9 @@ pub fn close_brackets(text: &str) -> String {
     }
     if let Some(quote) = &scan.quote {
         out.push_str(&quote.close());
+    }
+    if scan.operator {
+        out.push('%');
     }
     out.extend(scan.brackets.iter().rev().map(Bracket::close));
     out
@@ -663,11 +670,12 @@ impl LspCompleter {
 
     /// Whether completion as you type has anything worth showing here: a name
     /// of at least `min_chars` characters, or right after `$`, `@` or `::`;
-    /// never inside strings or comments.
+    /// never inside strings, comments or operator names.
     fn wanted(line: &str, start: usize, pos: usize, min_chars: usize) -> bool {
         let before = &line[..start];
         let prefix = &line[start..pos];
-        if prefix.starts_with(|c: char| c.is_ascii_digit()) || code_context(line, pos).in_string_or_comment {
+        let context = code_context(line, pos);
+        if prefix.starts_with(|c: char| c.is_ascii_digit()) || context.in_string_or_comment || context.in_operator {
             return false;
         }
         prefix.chars().count() >= min_chars || before.ends_with('$') || before.ends_with('@') || before.ends_with("::")
@@ -1008,6 +1016,21 @@ mod tests {
     }
 
     #[test]
+    fn special_operators_do_not_confuse_the_call() {
+        let call = |text: &str| code_context(text, text.len()).call.map(|c| (c.open, c.arg_index, c.arg_name));
+        assert_eq!(call("f(x %,% y, z"), Some((1, 1, None)));
+        assert_eq!(call("f(x %(% y, "), Some((1, 1, None)));
+        assert_eq!(call("f(x %(% y)"), None);
+        assert_eq!(call("f(a = x %=% y, b = "), Some((1, 1, Some("b".into()))));
+        assert_eq!(call("f(x %=% y"), Some((1, 0, None)));
+        // Still being typed: the cursor is in the same argument of the same call.
+        assert_eq!(call("f(1, x %,"), Some((1, 1, None)));
+        let typing = code_context("f(x %in", 7);
+        assert!(typing.in_operator && !typing.in_string_or_comment);
+        assert!(!code_context("f(x %in% ", 9).in_operator);
+    }
+
+    #[test]
     fn finds_the_namespace_a_name_is_completed_in() {
         assert_eq!(namespace_before("x <- base::mea", 11).as_deref(), Some("base"));
         assert_eq!(namespace_before("stats:::sd", 8).as_deref(), Some("stats"));
@@ -1023,6 +1046,10 @@ mod tests {
         assert_eq!(close_brackets("mean(x)"), "mean(x)");
         // In a raw string `\` escapes nothing and `"` alone doesn't end it.
         assert_eq!(close_brackets("f(r\"(a\\\""), "f(r\"(a\\\")\")");
+        // A `)` after an unfinished operator's `%` would be part of its name.
+        assert_eq!(close_brackets("f(x %in"), "f(x %in%)");
+        assert_eq!(close_brackets("f(x %(% y"), "f(x %(% y)");
+        assert_eq!(close_brackets("f(x %\"% y)"), "f(x %\"% y)");
     }
 
     #[test]
@@ -1092,6 +1119,11 @@ mod tests {
         assert!(!wanted("x <- 123", 1));
         assert!(!wanted("x <- \"abc", 1));
         assert!(!wanted("# abc", 1));
+        // Nor are the names of special operators, but what follows one is.
+        assert!(!wanted("x %in", 1));
+        assert!(wanted("x %in% me", 2));
+        assert!(wanted("x %\"% me", 2));
+        assert!(wanted("x %% me", 2));
     }
 
     /// A completer over a fake IDE that counts the completion requests it gets.

@@ -86,8 +86,8 @@ struct RelayState {
     pending_closes: Vec<String>,
     /// The terminal size last sent to ark as the render size.
     sent_pixels: Option<(u32, u32)>,
-    /// IDE requests not yet sent to ark, with when they were taken from the
-    /// channel (see [`CommRelay::expire_requests`]).
+    /// IDE requests not yet sent to ark, with when they were received from the
+    /// IDE (see [`CommRelay::expire_requests`]).
     waiting: VecDeque<(Instant, Value)>,
 }
 
@@ -428,9 +428,9 @@ impl CommRelay {
         let mut expired = Vec::new();
         {
             let mut state = self.state();
-            state.waiting.extend(ide.take_plot_requests().into_iter().map(|req| (now, req)));
-            state.waiting.retain(|(taken, req)| {
-                let late = expires_after(req).is_some_and(|timeout| now.duration_since(*taken) >= timeout);
+            state.waiting.extend(ide.take_plot_requests());
+            state.waiting.retain(|(received, req)| {
+                let late = is_late(*received, req);
                 if late {
                     expired.push(req.clone());
                 }
@@ -461,8 +461,21 @@ impl CommRelay {
             return;
         };
         self.expire_requests();
-        let requests: Vec<Value> = std::mem::take(&mut self.state().waiting).into_iter().map(|(_, req)| req).collect();
-        for req in requests {
+        self.dispatch_waiting(ide, client);
+    }
+
+    /// Sends the requests [`CommRelay::expire_requests`] kept to ark.
+    fn dispatch_waiting(&self, ide: &Ide, client: &KernelClient) {
+        let requests = std::mem::take(&mut self.state().waiting);
+        for (received, req) in requests {
+            // Checked again right before anything goes to ark: time has passed
+            // since the requests were taken, not least sending the ones ahead.
+            if is_late(received, &req) {
+                if let Some(reply) = expired_reply(&req) {
+                    ide.send(reply);
+                }
+                continue;
+            }
             let comm_id = req["comm_id"].as_str().unwrap_or_default();
             match req["type"].as_str() {
                 Some("plot_render") if !self.state().plot_comms.contains(comm_id) => {
@@ -587,8 +600,12 @@ impl CommRelay {
     }
 }
 
-/// The terminal's size in pixels, if it reports one.
-/// How long an IDE request may wait to be sent to ark: its `timeout_ms`
+/// Whether `req`, received at `received`, must no longer be sent to ark.
+fn is_late(received: Instant, req: &Value) -> bool {
+    expires_after(req).is_some_and(|timeout| received.elapsed() >= timeout)
+}
+
+/// How long after its receipt an IDE request may be sent to ark: its `timeout_ms`
 /// (what was left of the IDE's own timeout when it sent it). A request
 /// without one (from an older extension, or a hint like `plot_settings`) never expires.
 fn expires_after(req: &Value) -> Option<Duration> {
@@ -623,6 +640,7 @@ fn expired_reply(req: &Value) -> Option<Value> {
     }
 }
 
+/// The terminal's size in pixels, if it reports one.
 fn terminal_pixels() -> Option<(u32, u32)> {
     let size = crossterm::terminal::window_size().ok()?;
     let (w, h) = (u32::from(size.width), u32::from(size.height));
@@ -753,6 +771,7 @@ fn sixel(png_base64: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jupyter::ConnectionInfo;
 
     #[test]
     fn plot_size_fits_the_terminal_within_bounds() {
@@ -875,6 +894,108 @@ mod tests {
 
     fn nothing_sent(rx: &std::sync::mpsc::Receiver<Value>) {
         assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+    }
+
+    /// A kernel client whose shell channel ends at the returned socket.
+    fn fake_kernel() -> (KernelClient, zmq::Socket) {
+        let shell = zmq::Context::new().socket(zmq::ROUTER).unwrap();
+        shell.set_linger(0).unwrap();
+        shell.set_rcvtimeo(5000).unwrap();
+        shell.bind("tcp://127.0.0.1:*").unwrap();
+        let endpoint = shell.get_last_endpoint().unwrap().unwrap();
+        let info = ConnectionInfo {
+            shell_port: endpoint.rsplit(':').next().unwrap().parse().unwrap(),
+            // Nothing is read or written on the others.
+            iopub_port: 1,
+            stdin_port: 1,
+            control_port: 1,
+            hb_port: 1,
+            ip: "127.0.0.1".into(),
+            key: String::new(),
+            transport: "tcp".into(),
+            signature_scheme: "hmac-sha256".into(),
+            kernel_name: None,
+        };
+        (KernelClient::connect(&info).unwrap(), shell)
+    }
+
+    /// The `method` of the next `comm_msg` that reached the fake kernel.
+    fn kernel_got(shell: &zmq::Socket) -> String {
+        let frames = shell.recv_multipart(0).expect("a message for the kernel");
+        let content: Value = serde_json::from_slice(frames.last().unwrap()).unwrap();
+        content["data"]["method"].as_str().unwrap().to_string()
+    }
+
+    /// A hosted relay and the socket its IDE writes requests to, returned once
+    /// the console has received `requests`, none of them taken yet.
+    fn relay_having_received(requests: &[Value]) -> (CommRelay, std::sync::mpsc::Receiver<Value>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // `execute` is not relayed, so its arrival says the rest is there too.
+        let lines: String = requests.iter().chain([&json!({ "type": "execute" })]).map(|r| format!("{r}\n")).collect();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(lines.as_bytes()).unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { return };
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["type"] != "hello" {
+                    let _ = tx.send(msg);
+                }
+            }
+        });
+        let ide = Ide::connect(port, "token", Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+        for _ in 0..500 {
+            if !ide.take_events().is_empty() {
+                let relay = CommRelay::new(Some(ide));
+                relay.set_variables_comm("v");
+                return (relay, rx);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the requests never arrived");
+    }
+
+    fn rpc(id: u64, method: &str, timeout_ms: Option<u64>) -> Value {
+        let mut req = json!({ "type": "comm_rpc", "id": id, "comm": "variables", "method": method });
+        if let Some(ms) = timeout_ms {
+            req["timeout_ms"] = json!(ms);
+        }
+        req
+    }
+
+    #[test]
+    fn a_timeout_counts_time_queued_before_the_relay_takes_the_request() {
+        let (relay, rx) = relay_having_received(&[rpc(1, "clear", Some(100)), rpc(2, "list", None)]);
+        let (client, shell) = fake_kernel();
+        std::thread::sleep(Duration::from_millis(150));
+        relay.relay_requests(&client);
+        let msg = sent(&rx);
+        assert_eq!((msg["type"].as_str(), msg["id"].as_u64()), (Some("comm_rpc_reply"), Some(1)));
+        assert!(msg["error"]["message"].as_str().unwrap().contains("`clear` was not run"));
+        // Only the request without a timeout reached ark.
+        assert_eq!(kernel_got(&shell), "list");
+        relay.relay_requests(&client);
+        nothing_sent(&rx);
+    }
+
+    #[test]
+    fn a_request_that_expires_after_it_was_taken_is_not_sent() {
+        let (relay, rx) = relay_having_received(&[rpc(1, "clear", Some(60_000)), rpc(2, "list", None)]);
+        let (client, shell) = fake_kernel();
+        relay.expire_requests();
+        assert_eq!(relay.state().waiting.len(), 2);
+        // As if its time ran out between being taken and being sent.
+        relay.state().waiting[0].0 -= Duration::from_secs(60);
+        relay.dispatch_waiting(relay.ide().unwrap(), &client);
+        let msg = sent(&rx);
+        assert_eq!((msg["type"].as_str(), msg["id"].as_u64()), (Some("comm_rpc_reply"), Some(1)));
+        assert!(msg["error"]["message"].as_str().unwrap().contains("`clear` was not run"));
+        assert_eq!(kernel_got(&shell), "list");
+        relay.relay_requests(&client);
+        nothing_sent(&rx);
     }
 
     fn reply(msg_type: &str, parent: &str, content: Value) -> Message {

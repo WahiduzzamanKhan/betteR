@@ -583,6 +583,12 @@ def completion():
     check("signature shown under the input", "print_me_please(a, b = 2)" in out, out)
     check("current argument highlighted", "\x1b[1mb = 2" in t.raw, t.raw[-300:])
     t.clear_line()
+    # Brackets and commas in a special operator's name are not code.
+    t.raw = ""
+    t.send("print_me_please(x %(,% y, ")
+    t.idle(1.5)
+    check("signature ignores punctuation in a %op%", "\x1b[1mb = 2" in t.raw, t.raw[-300:])
+    t.clear_line()
 
     # Completion, signatures and help are asked again after code runs: a lookup
     # made before a command mustn't hide what the command defined. Typing the
@@ -1032,6 +1038,48 @@ def piped_streams():
               p.wait(timeout=60) == 0 and b"panicked" not in err, err[-300:])
 
 
+def piped_write_failure():
+    """Piped output that can't be written (a full disk)."""
+    if WINDOWS:
+        return
+
+    env = isolated_env()
+    del env["BETTER_CONFIG"]  # its missing file would be a warning on stderr
+
+    def run(script, command, out, both=False):
+        """`better` started by the shell `command`, with stdout (and stderr, if `both`) on `out`."""
+        return subprocess.run(["sh", "-c", command, BIN], input=script, stdout=out, text=True, timeout=120,
+                              stderr=subprocess.STDOUT if both else subprocess.PIPE, env=env)
+
+    # Appending beyond the file size limit fails on any Unix; the file is sparse.
+    limited = os.path.join(mkdtemp(), "out")
+    with open(limited, "w") as f:
+        f.truncate(64 << 20)
+    cases = [("a file at its size limit", limited, "a", 'trap "" XFSZ; ulimit -f 65536; exec "$0"', "File too large")]
+    if sys.platform == "linux":
+        cases.append(("/dev/full", "/dev/full", "w", 'exec "$0"', "No space left on device"))
+    for name, path, mode, command, reason in cases:
+        marker = os.path.join(mkdtemp(), "ran")
+        with open(path, mode) as out:
+            r = run(f'for (i in 1:50) print(i)\ninvisible(file.create("{marker}"))\n', command, out)
+            check(f"output to {name} that can't be written is reported once, exit 1",
+                  r.returncode == 1 and r.stderr.count("can't write the output") == 1 and reason in r.stderr
+                  and "panicked" not in r.stderr, (r.returncode, r.stderr[-300:]))
+            check(f"the rest of the script doesn't run after a failed write to {name}", not os.path.exists(marker))
+            r = run("print(42)\n", command, out, both=True)
+            check(f"stdout and stderr both on {name}: exit 1", r.returncode == 1, r.returncode)
+            r = run("x <- 1\n", command, out)
+            check(f"a script that prints nothing to {name} exits 0", r.returncode == 0 and r.stderr == "",
+                  (r.returncode, r.stderr[-300:]))
+
+
+def piped_open_line():
+    """Piped mode: output that doesn't end in a newline."""
+    r = piped('cat("Your "); x <- readline("name? "); cat("a"); cat("b")\n')
+    check("a piped readline() prompt continues the open line, which isn't printed again",
+          r.returncode == 0 and r.stdout == "Your name? \nab\n", (r.returncode, r.stdout[-300:]))
+
+
 def piped_last():
     """.Last in piped mode."""
     _quiet = isolated_env()
@@ -1445,6 +1493,8 @@ SECTIONS = [
     startup_r_home,
     piped_exit_status,
     piped_streams,
+    piped_write_failure,
+    piped_open_line,
     piped_last,
     piped_sigint,
     interactive_exit_status,
