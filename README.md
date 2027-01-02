@@ -264,7 +264,7 @@ better [OPTIONS]
 
 `--kernel` (it must be the first argument), `--lsp-stdio`, `--ide <PORT>` and `--shutdown` are used internally by the VS Code extension. `--shutdown -f <connection file>` ends that kernel's session the way `q()` would: R runs `.Last` and removes its temporary directory. `--ide` connects to it on `127.0.0.1:<PORT>` and needs the extension's token in the `BETTER_IDE_TOKEN` environment variable.
 
-**Running scripts:** if input is piped in, `better` runs it and exits. It stops at the first error and exits with code 1. `q(status = N)` exits with code N, and a script interrupted with Ctrl-C exits with 130:
+**Running scripts:** if input is piped in, `better` runs it and exits. It stops at the first error and exits with code 1. If its output can't be written (a full disk), it stops, says so on stderr and exits with code 1. `q(status = N)` exits with code N, and a script interrupted with Ctrl-C exits with 130:
 
 ```sh
 echo 'summary(mtcars)' | better

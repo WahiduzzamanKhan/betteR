@@ -238,13 +238,22 @@ struct Screen {
     /// Paint stdout / stderr: only when it is a terminal and `NO_COLOR` is unset.
     color_out: bool,
     color_err: bool,
-    /// Text written since the last newline, so input prompts can continue it.
+    /// Stdout and stderr.
+    out: Box<dyn Write + Send>,
+    err: Box<dyn Write + Send>,
+    /// Something was written since the last newline.
+    line_open: bool,
+    /// The text of that open line, so input prompts can redraw it. Only kept
+    /// in interactive mode: a batch run's lines can be arbitrarily long.
     partial_line: String,
-    /// `partial_line` was written to stderr (piped mode), so a newline closing
+    /// The open line was written to stderr (piped mode), so a newline closing
     /// it goes there too.
     partial_on_stderr: bool,
     /// Stdout's reader has gone away (`better < s.R | head`); the script stops.
     pipe_closed: bool,
+    /// The first other failure to write a batch run's output (a full disk):
+    /// the script stops, and `run_script` reports it.
+    write_error: Option<std::io::Error>,
     /// Output starting with one of R's debugger lines (`Called from:`, `debug
     /// at`, ...), held until the prompt shows whether R really stopped in
     /// the browser, and since when.
@@ -1143,7 +1152,7 @@ impl Repl {
     /// Returns the console's exit code: the session's own when it isn't 0
     /// (`q(status = N)`, or 1 for a crash or a stopped R), else 130 if Ctrl-C
     /// interrupted the script (`STATUS_CONTROL_C_EXIT` on Windows), 1 on an R
-    /// error, or 0.
+    /// error or if the output couldn't be written, or 0.
     pub fn run_script(&mut self, code: &str) -> Result<i32> {
         let result = self.execute_all(code, None, false);
         self.screen.finish_line();
@@ -1151,6 +1160,12 @@ impl Repl {
         if self.screen.pipe_closed {
             // Quiet and successful, as for any filter whose reader left.
             return Ok(0);
+        }
+        if let Some(err) = self.screen.write_error.take() {
+            self.screen.write(&format!("better: can't write the output: {err}"), Some(Color::LightRed.normal()));
+            self.screen.finish_line();
+            result?;
+            return Ok(if session != 0 { session } else { 1 });
         }
         let script = match result? {
             Outcome::Done { interrupted: true, .. } => INTERRUPTED_EXIT_CODE,
@@ -1165,6 +1180,9 @@ impl Repl {
     fn execute_all(&mut self, code: &str, location: Option<&Value>, echo: bool) -> Result<Outcome> {
         let mut last = Outcome::Done { error: false, interrupted: false };
         for chunk in split_top_level(code) {
+            if self.screen.output_lost() {
+                break;
+            }
             if echo {
                 self.echo(&chunk.text);
             }
@@ -1208,8 +1226,8 @@ impl Repl {
             if self.kernel_gone_with(&client) {
                 return Ok(Outcome::KernelGone);
             }
-            if self.screen.pipe_closed {
-                // Nobody reads the output any more: stop R's code, and let the
+            if self.screen.output_lost() {
+                // The output goes nowhere any more: stop R's code, and let the
                 // caller shut down gracefully.
                 client.send(Channel::Control, "interrupt_request", json!({}))?;
                 return Ok(Outcome::Done { error: false, interrupted: true });
@@ -1357,15 +1375,18 @@ impl Repl {
         let prompt = msg.content["prompt"].as_str().unwrap_or_default();
         let password = msg.content["password"].as_bool().unwrap_or(false);
         self.screen.release_debug(false);
-        // Re-draw any partial output line (e.g. `cat("Name? ")`) as part of the prompt.
-        let full_prompt = format!("{}{}", std::mem::take(&mut self.screen.partial_line), prompt);
-        // Piped mode has no editor to redraw it: the prompt is output, and
-        // is answered with an empty line.
+        // Piped mode has no editor to draw the prompt: it is output, after any
+        // partial output line, and is answered with an empty line.
         if !self.interactive() {
-            if !full_prompt.is_empty() {
-                self.screen.emit(&format!("{full_prompt}\n"), None);
+            if prompt.is_empty() {
+                self.screen.finish_line();
+            } else {
+                self.screen.emit(&format!("{prompt}\n"), None);
             }
-        } else if !full_prompt.is_empty() {
+        }
+        // Re-draw any partial output line (e.g. `cat("Name? ")`) as part of the prompt.
+        let full_prompt = format!("{}{}", self.screen.take_partial_line(), prompt);
+        if self.interactive() && !full_prompt.is_empty() {
             print!("\r\x1b[2K");
         }
 
@@ -1401,7 +1422,7 @@ impl Repl {
         let reply = if method == "ask_for_password" && self.editors.is_some() {
             let prompt = msg.content["params"]["prompt"].as_str().unwrap_or_default();
             self.screen.release_debug(false);
-            let full_prompt = format!("{}{}", std::mem::take(&mut self.screen.partial_line), prompt);
+            let full_prompt = format!("{}{}", self.screen.take_partial_line(), prompt);
             print!("\r\x1b[2K");
             password_rpc_reply(read_password(&full_prompt)?)
         } else if method == "ask_for_password" {
@@ -1555,9 +1576,13 @@ impl Screen {
             mode,
             color_out: wants_color(&std::io::stdout()),
             color_err: wants_color(&std::io::stderr()),
+            out: Box::new(std::io::stdout()),
+            err: Box::new(std::io::stderr()),
+            line_open: false,
             partial_line: String::new(),
             partial_on_stderr: false,
             pipe_closed: false,
+            write_error: None,
             held_debug: DebugHold::default(),
             drawn_prompt: None,
             prompt_overwritten: false,
@@ -1599,8 +1624,7 @@ impl Screen {
     /// R's standard output. From a line that starts like a debugger line on,
     /// it's held until the prompt shows what it was.
     fn write_stdout(&mut self, text: &str) {
-        let now = self.partial_line.is_empty();
-        let out = self.held_debug.feed(text, now, Instant::now());
+        let out = self.held_debug.feed(text, !self.line_open, Instant::now());
         self.emit(&out, None);
     }
 
@@ -1631,30 +1655,48 @@ impl Screen {
         };
         self.put(to_err, &painted);
         self.partial_on_stderr = to_err;
-        match text.rfind('\n') {
-            Some(i) => self.partial_line = text[i + 1..].to_string(),
-            None => self.partial_line.push_str(text),
+        self.line_open = !text.ends_with('\n');
+        if self.interactive() {
+            match text.rfind('\n') {
+                Some(i) => self.partial_line = text[i + 1..].to_string(),
+                None => self.partial_line.push_str(text),
+            }
         }
     }
 
+    /// The open line's text, for a prompt that redraws it as its own.
+    fn take_partial_line(&mut self) -> String {
+        self.line_open = false;
+        std::mem::take(&mut self.partial_line)
+    }
+
     fn finish_line(&mut self) {
-        if !self.partial_line.is_empty() {
+        if self.line_open {
             self.put(self.partial_on_stderr, "\n");
+            self.line_open = false;
             self.partial_line.clear();
         }
     }
 
-    /// Writes and flushes to stdout or stderr. A closed stdout (`| head`) is
-    /// noted in `pipe_closed` instead of panicking; other failures are ignored.
+    /// A batch run's output has nowhere to go any more, so the script stops.
+    fn output_lost(&self) -> bool {
+        self.pipe_closed || self.write_error.is_some()
+    }
+
+    /// Writes and flushes to stdout or stderr, without panicking. In a batch
+    /// run, a closed stdout (`| head`) is noted in `pipe_closed` and any other
+    /// failure in `write_error`; a closed stderr is ignored. Interactive mode
+    /// ignores them all.
     fn put(&mut self, to_err: bool, text: &str) {
-        let result = if to_err {
-            let mut out = std::io::stderr().lock();
-            write!(out, "{text}").and_then(|()| out.flush())
-        } else {
-            let mut out = std::io::stdout().lock();
-            write!(out, "{text}").and_then(|()| out.flush())
-        };
-        if !to_err && result.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) && !self.interactive() {
+        let out = if to_err { &mut self.err } else { &mut self.out };
+        let result = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+        let Err(err) = result else { return };
+        if self.interactive() {
+            return;
+        }
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            self.write_error.get_or_insert(err);
+        } else if !to_err {
             self.pipe_closed = true;
         }
     }
@@ -1942,8 +1984,128 @@ fn short_debug_location(message: &str, cwd: Option<&std::path::Path>, home: Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{locally_incomplete, password_key, password_rpc_reply, rows_above_cursor, PasswordKey};
+    use super::{locally_incomplete, password_key, password_rpc_reply, rows_above_cursor, Mode, PasswordKey, Screen};
     use crossterm::event::{KeyCode, KeyModifiers};
+    use nu_ansi_term::Color;
+    use std::io::{Error, ErrorKind, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// A stream that records what it's given, or fails once `fail` is set, when
+    /// written to or (as a buffered one does) only when flushed.
+    #[derive(Clone, Default)]
+    struct Stream {
+        written: Arc<Mutex<Vec<u8>>>,
+        fail: Option<ErrorKind>,
+        only_at_flush: bool,
+    }
+
+    impl Stream {
+        fn failing(kind: ErrorKind) -> Self {
+            Self { fail: Some(kind), ..Self::default() }
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.written.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl Write for Stream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.fail {
+                Some(kind) if !self.only_at_flush => Err(Error::from(kind)),
+                _ => self.written.lock().unwrap().write(buf),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.fail.map_or(Ok(()), |kind| Err(Error::from(kind)))
+        }
+    }
+
+    fn screen(mode: Mode, out: &Stream, err: &Stream) -> Screen {
+        Screen {
+            color_out: false,
+            color_err: false,
+            out: Box::new(out.clone()),
+            err: Box::new(err.clone()),
+            ..Screen::new(mode)
+        }
+    }
+
+    #[test]
+    fn a_failed_write_is_kept_once_and_stops_a_batch_run() {
+        for only_at_flush in [false, true] {
+            let out = Stream { only_at_flush, ..Stream::failing(ErrorKind::StorageFull) };
+            let mut s = screen(Mode::Piped, &out, &Stream::default());
+            assert!(!s.output_lost());
+            s.write_stdout("[1] 42\n");
+            assert!(s.output_lost() && !s.pipe_closed);
+            // Later failures don't replace the first one.
+            s.out = Box::new(Stream::failing(ErrorKind::PermissionDenied));
+            s.write_stdout("more\n");
+            assert_eq!(s.write_error.map(|e| e.kind()), Some(ErrorKind::StorageFull));
+        }
+    }
+
+    #[test]
+    fn a_failed_stderr_write_counts_too() {
+        let mut s = screen(Mode::Piped, &Stream::default(), &Stream::failing(ErrorKind::StorageFull));
+        s.write("a message\n", Some(Color::Red.normal()));
+        assert!(s.output_lost() && s.write_error.is_some());
+    }
+
+    #[test]
+    fn a_closed_pipe_is_not_a_write_error() {
+        let closed = Stream::failing(ErrorKind::BrokenPipe);
+        let mut s = screen(Mode::Piped, &closed, &Stream::default());
+        s.write_stdout("x\n");
+        assert!(s.pipe_closed && s.write_error.is_none());
+        // A closed stderr doesn't stop the script.
+        let mut s = screen(Mode::Piped, &Stream::default(), &closed);
+        s.write("x\n", Some(Color::Red.normal()));
+        assert!(!s.output_lost());
+    }
+
+    #[test]
+    fn interactive_mode_ignores_write_failures() {
+        for kind in [ErrorKind::StorageFull, ErrorKind::BrokenPipe] {
+            let mut s = screen(Mode::Interactive, &Stream::failing(kind), &Stream::default());
+            s.write_stdout("x\n");
+            assert!(!s.output_lost());
+        }
+    }
+
+    #[test]
+    fn a_batch_run_closes_an_open_line_without_keeping_its_text() {
+        let (out, err) = (Stream::default(), Stream::default());
+        let mut s = screen(Mode::Piped, &out, &err);
+        for _ in 0..1000 {
+            s.write_stdout("0123456789");
+        }
+        assert!(s.line_open);
+        assert_eq!(s.partial_line.capacity(), 0);
+        s.finish_line();
+        s.finish_line();
+        assert_eq!(out.text(), "0123456789".repeat(1000) + "\n");
+        // The newline goes to the stream the open line is on.
+        s.write("done\nnote", Some(Color::Red.normal()));
+        s.finish_line();
+        assert_eq!(err.text(), "done\nnote\n");
+        s.write_stdout("whole\n");
+        assert!(!s.line_open);
+    }
+
+    #[test]
+    fn interactive_mode_keeps_the_open_line_for_the_prompt() {
+        let out = Stream::default();
+        let mut s = screen(Mode::Interactive, &out, &Stream::default());
+        s.write_stdout("first\nYour ");
+        s.write_stdout("name? ");
+        assert_eq!(s.take_partial_line(), "Your name? ");
+        // The prompt took the line over, so there is none to close.
+        s.finish_line();
+        assert_eq!(out.text(), "first\nYour name? ");
+    }
 
     #[test]
     fn local_check_finds_unfinished_input() {
